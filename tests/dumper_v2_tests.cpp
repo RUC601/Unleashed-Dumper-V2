@@ -359,6 +359,195 @@ void verify_synthetic_4layers(const ud::fs::path& runtime, const ud::fs::path& t
         bad_caller.sections[0].bytes[0x2D] = 0xC3;
         const auto bad_caller_res = ud::scan(bad_caller, rules_path, runtime, "CN");
         check(field_of(bad_caller_res, "caller_disp").status == ud::Status::Ambiguous && !field_of(bad_caller_res, "caller_disp").value.has_value(), "layer2_caller_extract_conflict_ambiguous");
+
+        // Non-executable call_target (CALL targeting .rdata at 0x2000) -> rejected!
+        auto non_exec_call = img;
+        write_rel32(non_exec_call.sections[0].bytes, 0x05, 0x1004, 0x2000, 5);
+        const auto non_exec_res = ud::scan(non_exec_call, rules_path, runtime, "CN");
+        check(!field_of(non_exec_res, "callee_ok").value.has_value() &&
+              field_of(non_exec_res, "callee_ok").status != ud::Status::Located,
+              "layer2_non_executable_call_target_rejected");
+
+        // Embedded 0xE8 inside movabs rax, imm64 whose trailing 4 bytes point to 0x1080 -> must NOT be counted as a 3rd caller!
+        auto embedded_e8 = img;
+        // At 0x1050 (after 0xCC padding): 48 B8 <00 00 E8 disp32 00> (10 bytes, 0xE8 sits at 0x1054)
+        embedded_e8.sections[0].bytes[0x50] = 0x48;
+        embedded_e8.sections[0].bytes[0x51] = 0xB8;
+        embedded_e8.sections[0].bytes[0x52] = 0x00;
+        embedded_e8.sections[0].bytes[0x53] = 0x00;
+        embedded_e8.sections[0].bytes[0x54] = 0xE8;
+        write_rel32(embedded_e8.sections[0].bytes, 0x55, 0x1054, 0x1080, 5);
+        embedded_e8.sections[0].bytes[0x59] = 0x00;
+        embedded_e8.sections[0].bytes[0x5A] = 0xC3;
+        const auto embedded_res = ud::scan(embedded_e8, rules_path, runtime, "CN");
+        check(value_of(embedded_res, "callee_ok") == 0x1080 &&
+              field_of(embedded_res, "callee_ok").status == ud::Status::Located,
+              "layer2_embedded_e8_byte_not_counted_as_caller");
+    }
+
+    // 3. Layer 1/2 safety caps (string_code_ref >128 anchors, caller_extract >512 callers)
+    {
+        const auto rules_path = temp_dir / "layer12-caps.json";
+        std::ofstream(rules_path) << R"({
+          "schema": "unleashed-dumper-rules/2",
+          "profiles": [{
+            "region": "CN",
+            "name": "cap synthetic",
+            "patterns": [{"id": "entry", "pattern": "48 83 EC 28 E8 ?? ?? ?? ?? 48 83 C4 28 C3"}],
+            "fields": [
+              {"id": "many_str", "name": "ManyStr", "group": "caps", "extract": "string_code_ref", "string": "SpamAnchorKey", "window_before": 0, "window_after": 8, "mnemonic": "lea", "capture": "rip"},
+              {"id": "entry_rva", "name": "EntryRva", "group": "caps", "rule": "entry", "extract": "match"},
+              {"id": "hot_callee", "name": "HotCallee", "group": "caps", "reference": "entry_rva", "extract": "call_target", "window_size": 14, "max_callers": 600},
+              {"id": "hot_caller", "name": "HotCaller", "group": "caps", "reference": "entry_rva", "extract": "call_target", "window_size": 14},
+              {"id": "hot_extract", "name": "HotExtract", "group": "caps", "reference": "hot_caller", "extract": "caller_extract", "mnemonic": "mov", "non_stack_mem": true, "capture": "mem"}
+            ],
+            "recipes": []
+          }]
+        })";
+        ud::Image img;
+        img.image_size = 0x6000;
+        img.preferred_base = 0x140000000ULL;
+        ud::Section text;
+        text.name = ".text"; text.rva = 0x1000; text.size = 0x3000; text.flags = 0x20000000;
+        text.bytes.assign(text.size, 0xCC); text.valid = {{0, text.size}};
+        ud::Section rdata;
+        rdata.name = ".rdata"; rdata.rva = 0x4000; rdata.size = 0x100; rdata.flags = 0x40000000;
+        rdata.bytes.assign(rdata.size, 0); rdata.valid = {{0, rdata.size}};
+        const std::string key = "SpamAnchorKey";
+        std::memcpy(rdata.bytes.data() + 0x10, key.data(), key.size() + 1); // 0x4010
+
+        // 140 LEAs to 0x4010
+        for (size_t i = 0; i < 140; ++i) {
+            const size_t pos = 0x100 + i * 8;
+            text.bytes[pos] = 0x48; text.bytes[pos + 1] = 0x8D; text.bytes[pos + 2] = 0x0D;
+            write_rel32(text.bytes, pos + 3, static_cast<uint32_t>(0x1000 + pos), 0x4010, 7);
+        }
+        // Entry at 0x1000 calling callee at 0x2F00 + 520 more direct CALLs to 0x2F00
+        const uint8_t entry_code[]{0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3};
+        std::memcpy(text.bytes.data(), entry_code, sizeof(entry_code));
+        write_rel32(text.bytes, 5, 0x1004, 0x2F00, 5);
+        text.bytes[0x1F00] = 0xC3; // 0x2F00
+        for (size_t i = 0; i < 520; ++i) {
+            const size_t pos = 0x700 + i * 6;
+            text.bytes[pos] = 0xE8;
+            write_rel32(text.bytes, pos + 1, static_cast<uint32_t>(0x1000 + pos), 0x2F00, 5);
+            text.bytes[pos + 5] = 0xC3;
+        }
+        img.sections.push_back(text);
+        img.sections.push_back(rdata);
+
+        const auto res = ud::scan(img, rules_path, runtime, "CN");
+        check(field_of(res, "many_str").status == ud::Status::Ambiguous && !field_of(res, "many_str").value.has_value(), "layer1_string_code_ref_cap_ambiguous");
+        check(field_of(res, "hot_callee").status == ud::Status::Unsupported && !field_of(res, "hot_callee").value.has_value(), "layer2_call_target_capped_max_callers_rejected");
+        check(field_of(res, "hot_extract").status == ud::Status::Ambiguous && !field_of(res, "hot_extract").value.has_value(), "layer2_caller_extract_cap_ambiguous");
+    }
+
+    // 4. Layer 4 symmetric corroboration invalidation (delta, sum, and ambiguous primary)
+    {
+        const auto rules_path = temp_dir / "layer4-symmetric.json";
+        std::ofstream(rules_path) << R"({
+          "schema": "unleashed-dumper-rules/2",
+          "profiles": [{
+            "region": "CN",
+            "name": "corroboration synthetic",
+            "patterns": [
+              {"id": "p1", "pattern": "48 C7 C0 ?? ?? ?? ?? 90 C3"},
+              {"id": "p2", "pattern": "48 C7 C1 ?? ?? ?? ?? 90 C3"},
+              {"id": "p3", "pattern": "48 C7 C2 ?? ?? ?? ?? 90 C3"},
+              {"id": "p4", "pattern": "48 C7 C3 ?? ?? ?? ?? 90 C3"}
+            ],
+            "fields": [
+              {"id": "d_pri", "name": "DeltaPri", "group": "corr", "rule": "p1", "offset": 0, "extract": "imm", "mnemonic": "mov"},
+              {"id": "d_sec", "name": "DeltaSec", "group": "corr", "rule": "p2", "offset": 0, "extract": "imm", "mnemonic": "mov"},
+              {"id": "s_pri", "name": "SumPri", "group": "corr", "rule": "p3", "offset": 0, "extract": "imm", "mnemonic": "mov"},
+              {"id": "s_sec", "name": "SumSec", "group": "corr", "rule": "p4", "offset": 0, "extract": "imm", "mnemonic": "mov"}
+            ],
+            "corroborations": [
+              {"field": "d_pri", "secondary": "d_sec", "relation": "delta", "expected": "0x278"},
+              {"field": "s_pri", "secondary": "s_sec", "relation": "sum", "expected": 64}
+            ],
+            "recipes": []
+          }]
+        })";
+        ud::Image img;
+        img.image_size = 0x2000;
+        ud::Section text;
+        text.name = ".text"; text.rva = 0x1000; text.size = 0x100; text.flags = 0x20000000;
+        text.bytes.assign(text.size, 0xCC); text.valid = {{0, text.size}};
+        auto emit_mov = [&](size_t at, uint8_t reg_modrm, uint32_t imm) {
+            text.bytes[at] = 0x48; text.bytes[at + 1] = 0xC7; text.bytes[at + 2] = reg_modrm;
+            std::memcpy(text.bytes.data() + at + 3, &imm, 4);
+            text.bytes[at + 7] = 0x90; text.bytes[at + 8] = 0xC3;
+        };
+        emit_mov(0x00, 0xC0, 0x1278); // d_pri
+        emit_mov(0x10, 0xC1, 0x1000); // d_sec (delta == 0x278)
+        emit_mov(0x20, 0xC2, 20);     // s_pri
+        emit_mov(0x30, 0xC3, 44);     // s_sec (sum == 64)
+        img.sections.push_back(text);
+
+        const auto ok_res = ud::scan(img, rules_path, runtime, "CN");
+        check(field_of(ok_res, "d_pri").corroboration == ud::CorroborationStatus::VerifiedStatic &&
+              field_of(ok_res, "s_pri").corroboration == ud::CorroborationStatus::VerifiedStatic,
+              "layer4_delta_and_sum_verified_static");
+
+        // Break BOTH delta (0x1278 - 0x1004 != 0x278) and sum (20 + 45 != 64) -> ALL FOUR must become Ambiguous/Conflict!
+        auto bad = img;
+        uint32_t bad_d = 0x1004, bad_s = 45;
+        std::memcpy(bad.sections[0].bytes.data() + 0x13, &bad_d, 4);
+        std::memcpy(bad.sections[0].bytes.data() + 0x33, &bad_s, 4);
+        const auto bad_res = ud::scan(bad, rules_path, runtime, "CN");
+        for (const auto* id : {"d_pri", "d_sec", "s_pri", "s_sec"}) {
+            const auto& fld = field_of(bad_res, id);
+            check(fld.status == ud::Status::Ambiguous && fld.corroboration == ud::CorroborationStatus::Conflict && !fld.value.has_value(),
+                  std::string("layer4_symmetric_conflict_") + id);
+        }
+        check(ud::reference_header(bad_res).find("inline constexpr") == std::string::npos, "layer4_symmetric_conflict_zero_header_exports");
+    }
+
+    // 5. Layer 1 data_string_ref error & overflow paths
+    {
+        const auto rules_path = temp_dir / "layer1-data-string-errors.json";
+        std::ofstream(rules_path) << R"({
+          "schema": "unleashed-dumper-rules/2",
+          "profiles": [{
+            "region": "CN",
+            "name": "data_string_ref error paths",
+            "patterns": [],
+            "fields": [
+              {"id": "dup_str", "name": "DupStr", "group": "dsr", "extract": "data_string_ref", "string": "DuplicateKey"},
+              {"id": "dup_ptr", "name": "DupPtr", "group": "dsr", "extract": "data_string_ref", "string": "UniqueKeyTwoPtrs"},
+              {"id": "oob_off", "name": "OobOff", "group": "dsr", "extract": "data_string_ref", "string": "GoodKey", "record_offset": 4096, "record_size": 8},
+              {"id": "underflow_off", "name": "UnderflowOff", "group": "dsr", "extract": "data_string_ref", "string": "GoodKey", "record_offset": -999999, "record_size": 8}
+            ],
+            "recipes": []
+          }]
+        })";
+        ud::Image img;
+        img.image_size = 0x3000;
+        img.preferred_base = 0x140000000ULL;
+        ud::Section text;
+        text.name = ".text"; text.rva = 0x1000; text.size = 0x40; text.flags = 0x20000000;
+        text.bytes.assign(text.size, 0xCC); text.valid = {{0, text.size}};
+        ud::Section rdata;
+        rdata.name = ".rdata"; rdata.rva = 0x2000; rdata.size = 0x200; rdata.flags = 0x40000000;
+        rdata.bytes.assign(rdata.size, 0); rdata.valid = {{0, rdata.size}};
+        auto put_str = [&](size_t off, const char* s) { std::memcpy(rdata.bytes.data() + off, s, std::strlen(s) + 1); };
+        auto put_va = [&](size_t off, uint64_t rva) { const uint64_t va = img.preferred_base + rva; std::memcpy(rdata.bytes.data() + off, &va, 8); };
+        put_str(0x00, "DuplicateKey");
+        put_str(0x20, "DuplicateKey");
+        put_str(0x40, "UniqueKeyTwoPtrs");
+        put_va(0x80, 0x2040);
+        put_va(0x88, 0x2040);
+        put_str(0xA0, "GoodKey");
+        put_va(0xC0, 0x20A0);
+        img.sections.push_back(text);
+        img.sections.push_back(rdata);
+
+        const auto res = ud::scan(img, rules_path, runtime, "CN");
+        check(field_of(res, "dup_str").status == ud::Status::Ambiguous && !field_of(res, "dup_str").value.has_value(), "layer1_dsr_dup_string_ambiguous");
+        check(field_of(res, "dup_ptr").status == ud::Status::Ambiguous && !field_of(res, "dup_ptr").value.has_value(), "layer1_dsr_dup_ptr_ambiguous");
+        check(field_of(res, "oob_off").status == ud::Status::Unsupported && !field_of(res, "oob_off").value.has_value(), "layer1_dsr_oob_offset_unsupported");
+        check(field_of(res, "underflow_off").status == ud::Status::Unsupported && !field_of(res, "underflow_off").value.has_value(), "layer1_dsr_underflow_offset_unsupported");
     }
 }
 } // namespace

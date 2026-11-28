@@ -278,6 +278,11 @@ std::vector<Instruction> decode_range(const Image& image, Decoder& decoder, uint
     }
     return result;
 }
+bool is_executable_code(const Image& image, uint64_t rva, size_t length = 1) {
+    return std::any_of(image.sections.begin(), image.sections.end(), [&](const Section& section) {
+        return (section.flags & IMAGE_SCN_MEM_EXECUTE) && section.contains(rva, length);
+    });
+}
 std::optional<uint64_t> operand_capture(const Image& image, const Instruction& instruction, const std::string& mode, const json::Value& spec) {
     if (mode == "rva") return instruction.code.address;
     const auto& x = instruction.detail.x86;
@@ -291,7 +296,7 @@ std::optional<uint64_t> operand_capture(const Image& image, const Instruction& i
             const auto target = static_cast<int64_t>(instruction.code.address + instruction.code.size) + op.mem.disp;
             if (target >= 0 && static_cast<uint64_t>(target) < image.image_size) values.insert(static_cast<uint64_t>(target));
         } else if (mode == "call_target" && (instruction.code.bytes[0] == 0xE8 || instruction.code.bytes[0] == 0xE9) && instruction.code.size == 5 && op.type == X86_OP_IMM) {
-            if (op.imm >= 0 && static_cast<uint64_t>(op.imm) < image.image_size) values.insert(static_cast<uint64_t>(op.imm));
+            if (op.imm >= 0 && is_executable_code(image, static_cast<uint64_t>(op.imm), 1)) values.insert(static_cast<uint64_t>(op.imm));
         }
     }
     if (values.size() == 1) return *values.begin();
@@ -369,22 +374,83 @@ std::vector<Instruction> around_anchor(const Image& image, Decoder& decoder, uin
     for (const auto& [rva, instruction] : matches) { (void)rva; result.push_back(instruction); }
     return result;
 }
-using CallerCache = std::map<uint64_t, std::vector<uint64_t>>;
-const std::vector<uint64_t>& direct_callers(const Image& image, uint64_t target, CallerCache& cache, std::stop_token stop) {
+constexpr size_t kMaxDirectCallers = 512;
+constexpr size_t kMaxStringCodeAnchors = 128;
+struct CallerHits { std::vector<uint64_t> sites; bool capped{}; };
+using CallerCache = std::map<uint64_t, CallerHits>;
+
+std::optional<uint64_t> pdata_function_start(const Image& image, uint64_t rva) {
+    for (const auto& section : image.sections) if (section.name == ".pdata" && section.valid_bytes() == section.size && section.size >= 12) {
+        const size_t count = section.size / 12;
+        size_t lo = 0, hi = count;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            uint32_t begin{}, end{};
+            std::memcpy(&begin, section.bytes.data() + mid * 12, 4);
+            std::memcpy(&end, section.bytes.data() + mid * 12 + 4, 4);
+            if (rva < begin) hi = mid;
+            else if (rva >= end) lo = mid + 1;
+            else return rva + 5 <= end ? std::optional<uint64_t>(begin) : std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+bool valid_call_boundary(const Image& image, Decoder& decoder, const Section& section, Span span, uint64_t rva, std::stop_token stop) {
+    cs_detail detail{};
+    try {
+        const auto ins = decoder.one(image, rva, 5, detail);
+        if (ins.id != X86_INS_CALL || ins.size != 5) return false;
+    } catch (const std::exception&) { return false; }
+    auto check_from = [&](uint64_t start) -> int {
+        uint64_t cursor = start;
+        while (cursor < rva && !stop.stop_requested()) {
+            cs_detail step_detail{};
+            cs_insn ins{};
+            try { ins = decoder.one(image, cursor, static_cast<size_t>(rva + 15 - cursor), step_detail); }
+            catch (const std::exception&) { return 0; }
+            if (!ins.size) return 0;
+            if (cursor + ins.size > rva) return -1;
+            cursor += ins.size;
+        }
+        return cursor == rva ? 1 : 0;
+    };
+    if (const auto fn_start = pdata_function_start(image, rva); fn_start && *fn_start <= rva && rva - *fn_start <= 65536) {
+        const int verdict = check_from(*fn_start);
+        if (verdict != 0) return verdict > 0;
+    }
+    const size_t offset = static_cast<size_t>(rva - section.rva);
+    const size_t span_begin = span.offset;
+    size_t sync = offset > span_begin + 64 ? offset - 64 : span_begin;
+    if (sync > span_begin) {
+        bool found_pad = false;
+        for (size_t pos = offset; pos > sync + 1; --pos) {
+            if (section.bytes[pos - 1] == 0xCC && section.bytes[pos - 2] == 0xCC) { sync = pos; found_pad = true; break; }
+        }
+        if (!found_pad) return true;
+    }
+    while (sync < offset && section.bytes[sync] == 0xCC) ++sync;
+    const int verdict = check_from(uint64_t(section.rva) + sync);
+    return verdict != -1;
+}
+const CallerHits& direct_callers(const Image& image, Decoder& decoder, uint64_t target, CallerCache& cache, std::stop_token stop) {
     const auto found = cache.find(target);
     if (found != cache.end()) return found->second;
-    std::vector<uint64_t> sites;
+    CallerHits result;
+    if (!is_executable_code(image, target, 1)) return cache.emplace(target, std::move(result)).first->second;
     for (const auto& section : image.sections) if (section.flags & IMAGE_SCN_MEM_EXECUTE) for (const auto span : section.valid) {
         const auto end = size_t(span.offset) + span.size;
         for (size_t offset = span.offset; offset + 5 <= end; ++offset) {
-            if ((offset & 0xFFFF) == 0 && stop.stop_requested()) return cache.emplace(target, std::move(sites)).first->second;
+            if ((offset & 0xFFFF) == 0 && stop.stop_requested()) return cache.emplace(target, std::move(result)).first->second;
             if (section.bytes[offset] != 0xE8) continue;
             int32_t displacement{}; std::memcpy(&displacement, section.bytes.data() + offset + 1, sizeof(displacement));
             const auto rva = uint64_t(section.rva) + offset;
-            if (static_cast<int64_t>(rva + 5) + displacement == static_cast<int64_t>(target)) sites.push_back(rva);
+            if (static_cast<int64_t>(rva + 5) + displacement != static_cast<int64_t>(target)) continue;
+            if (!valid_call_boundary(image, decoder, section, span, rva, stop)) continue;
+            if (result.sites.size() >= kMaxDirectCallers) { result.capped = true; return cache.emplace(target, std::move(result)).first->second; }
+            result.sites.push_back(rva);
         }
     }
-    return cache.emplace(target, std::move(sites)).first->second;
+    return cache.emplace(target, std::move(result)).first->second;
 }
 bool extract_call_target(Field& field, const json::Value& spec, const Image& image, Decoder& decoder, uint64_t root, CallerCache& cache, std::stop_token stop) {
     const auto offset = bounded(spec, "offset", 0);
@@ -402,23 +468,30 @@ bool extract_call_target(Field& field, const json::Value& spec, const Image& ima
     else if (calls.size() != 1) { field.status = Status::Ambiguous; field.note = "Multiple CALL/JMP targets; specify call_index or offset"; return false; }
     if (index >= calls.size()) { field.note = "call_index is outside the matched calls"; return false; }
     const auto target = *operand_capture(image, calls[index], "call_target", spec);
-    const auto& sites = direct_callers(image, target, cache, stop);
-    field.evidence.push_back(evidence(calls[index].code, "call_target; direct_callers=" + std::to_string(sites.size())));
-    if ((spec.HasMember("min_callers") && sites.size() < json::number(spec, "min_callers")) || (spec.HasMember("max_callers") && sites.size() > json::number(spec, "max_callers"))) {
+    if (!is_executable_code(image, target, 1)) { field.status = Status::Unsupported; field.note = "CALL/JMP target is outside executable code"; return false; }
+    const auto& callers = direct_callers(image, decoder, target, cache, stop);
+    const std::string count_label = std::to_string(callers.sites.size()) + (callers.capped ? "+" : "");
+    field.evidence.push_back(evidence(calls[index].code, "call_target; direct_callers=" + count_label));
+    if ((spec.HasMember("min_callers") && !callers.capped && callers.sites.size() < json::number(spec, "min_callers")) ||
+        (spec.HasMember("max_callers") && (callers.capped || callers.sites.size() > json::number(spec, "max_callers")))) {
         field.status = Status::Unsupported; field.note = "Direct CALL topology count is outside the configured range"; return false;
     }
-    field.value = target; field.note = "Direct CALL/JMP target; direct_callers=" + std::to_string(sites.size()); return true;
+    field.value = target; field.note = "Direct CALL/JMP target; direct_callers=" + count_label; return true;
 }
 bool extract_caller(Field& field, const json::Value& spec, const Image& image, Decoder& decoder, uint64_t target, CallerCache& cache, std::stop_token stop) {
-    const auto& sites = direct_callers(image, target, cache, stop);
-    const auto before = bounded(spec, "window_before", 32, 4096), after = bounded(spec, "window_after", 32, 4096);
+    const auto& callers = direct_callers(image, decoder, target, cache, stop);
+    if (callers.capped) {
+        field.status = Status::Ambiguous; field.value.reset(); field.text.clear();
+        field.note = "Direct CALL caller count exceeded safety cap"; return false;
+    }
+    const auto before = bounded(spec, "window_before", 32, 1024), after = bounded(spec, "window_after", 32, 1024);
     const auto mode = json::text(spec, "capture", spec.HasMember("operand") && spec["operand"].IsString() ? json::text(spec, "operand") : "mem");
     const auto& filter = spec.HasMember("filter") ? json::get(spec, "filter") : spec;
     std::vector<Capture> captures;
-    for (const auto site : sites) {
+    for (const auto site : callers.sites) {
         for (const auto& instruction : around_anchor(image, decoder, site, before, 5 + after, stop)) if (instruction_matches(image, instruction, decoder, filter))
             if (auto value = operand_capture(image, instruction, mode, filter)) {
-                const auto key = "caller_extract; direct_callers=" + std::to_string(sites.size());
+                const auto key = "caller_extract; direct_callers=" + std::to_string(callers.sites.size());
                 auto call = decode_range(image, decoder, site, 5, stop);
                 Capture capture{*value, {evidence(instruction.code, key)}};
                 if (!call.empty()) capture.evidence.push_back(evidence(call.front().code, key));
@@ -427,7 +500,7 @@ bool extract_caller(Field& field, const json::Value& spec, const Image& image, D
         if (stop.stop_requested()) break;
     }
     const auto okay = accept_captures(field, captures);
-    field.note += "; direct_callers=" + std::to_string(sites.size()); return okay;
+    field.note += "; direct_callers=" + std::to_string(callers.sites.size()); return okay;
 }
 bool extract_string_code_ref(Field& field, const json::Value& spec, const Image& image, Decoder& decoder, std::stop_token stop) {
     std::vector<uint64_t> anchors;
@@ -455,7 +528,10 @@ bool extract_string_code_ref(Field& field, const json::Value& spec, const Image&
                 for (size_t back = 1; back <= 11 && offset >= span.offset + back; ++back) {
                     const auto rva = uint64_t(section.rva) + offset - back;
                     auto decoded = decode_range(image, decoder, rva, std::min<size_t>(15, end - offset + back), stop);
-                    if (!decoded.empty() && decoded.front().detail.x86.encoding.imm_size == 4 && rva + decoded.front().detail.x86.encoding.imm_offset == section.rva + offset) anchors.push_back(rva);
+                    if (!decoded.empty() && decoded.front().detail.x86.encoding.imm_size == 4 && rva + decoded.front().detail.x86.encoding.imm_offset == section.rva + offset) {
+                        anchors.push_back(rva);
+                        if (anchors.size() > kMaxStringCodeAnchors) { field.status = Status::Ambiguous; field.note = "Too many code references to constant anchor (safety cap exceeded)"; return false; }
+                    }
                 }
                 continue;
             }
@@ -463,7 +539,10 @@ bool extract_string_code_ref(Field& field, const json::Value& spec, const Image&
             auto decoded = decode_range(image, decoder, rva, std::min<size_t>(15, end - offset), stop);
             if (decoded.empty() || decoded.front().code.id != X86_INS_LEA) continue;
             const auto value = operand_capture(image, decoded.front(), "rip", no_filter());
-            if (value && *value == *string_rva) anchors.push_back(rva);
+            if (value && *value == *string_rva) {
+                anchors.push_back(rva);
+                if (anchors.size() > kMaxStringCodeAnchors) { field.status = Status::Ambiguous; field.note = "Too many code references to string anchor (safety cap exceeded)"; return false; }
+            }
         }
     }
     std::sort(anchors.begin(), anchors.end()); anchors.erase(std::unique(anchors.begin(), anchors.end()), anchors.end());
@@ -473,7 +552,7 @@ bool extract_string_code_ref(Field& field, const json::Value& spec, const Image&
         const auto prefix = rva ? image.at(rva - 1, 1) : std::span<const uint8_t>{};
         return !prefix.empty() && std::binary_search(all_anchors.begin(), all_anchors.end(), rva - 1) && prefix[0] >= 0x40 && prefix[0] <= 0x4F;
     });
-    const auto before = bounded(spec, "window_before", 0, 4096), after = bounded(spec, "window_after", 96, 4096);
+    const auto before = bounded(spec, "window_before", 0, 1024), after = bounded(spec, "window_after", 96, 1024);
     const auto mode = json::text(spec, "capture", spec.HasMember("operand") && spec["operand"].IsString() ? json::text(spec, "operand") : "rip");
     const auto& filter = spec.HasMember("filter") ? json::get(spec, "filter") : spec;
     std::vector<Capture> captures; size_t matching_anchors{};
@@ -1050,13 +1129,17 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
             for (const auto& id : secondaries(*check.spec)) {
                 if (id == primary->id) throw std::runtime_error("Corroboration cannot use the primary as its secondary");
                 auto* secondary = mutable_field(id);
+                if (primary->status == Status::Ambiguous && secondary && resolved(*secondary) && relation != "present") {
+                    conflict(*secondary, "Primary anchor is ambiguous: " + primary->id); changed = true;
+                    continue;
+                }
                 if (!resolved(*primary)) continue;
                 if (secondary && secondary->status == Status::Ambiguous) {
                     conflict(*primary, "Secondary anchor is ambiguous: " + id); changed = true;
                 } else if (secondary && resolved(*secondary)) {
                     if (!agrees(*primary, *secondary, *check.spec)) {
                         conflict(*primary, "Cross-source relation failed: " + relation + " with " + id);
-                        if (relation == "equal") conflict(*secondary, "Cross-source equality failed with " + primary->id);
+                        if (relation != "present") conflict(*secondary, "Cross-source relation failed: " + relation + " with " + primary->id);
                         changed = true;
                     }
                 } else if (json::flag(*check.spec, "strict") && primary->status == Status::Located) {
