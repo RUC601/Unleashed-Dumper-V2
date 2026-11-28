@@ -225,6 +225,10 @@ void result_rows(const Result& result,int& selected) {
         ImGui::Separator(); ImGui::BeginChild("定位依据",ImVec2(0,0));
         const auto& f=result.fields.at(selected); heading(f.name.c_str(),14);
         ImGui::TextWrapped("%s",diagnostic(f.note).c_str());
+        ImGui::TextDisabled(tr("锚点层/来源：%s","Anchor layer/source: %s"),f.anchor_layer.empty()?tr("未声明","unspecified"):f.anchor_layer.c_str());
+        ImGui::TextColored(f.corroboration==CorroborationStatus::VerifiedStatic?text:warning,"[%s]",corroboration_key(f.corroboration).c_str());
+        ImGui::TextWrapped(tr("清单组：%s","Checklist group: %s"),checklist_group(f).c_str());
+        ImGui::TextWrapped("Static / Offline / Live: %s / %s / %s",f.tri_state.static_state.empty()?"not_recorded":f.tri_state.static_state.c_str(),f.tri_state.offline_state.empty()?"not_recorded":f.tri_state.offline_state.c_str(),f.tri_state.live_state.empty()?"not_recorded":f.tri_state.live_state.c_str());
         if(!f.consumer.empty()) ImGui::TextWrapped("UN: %s",f.consumer.c_str());
         if(ImGui::TreeNode(tr("证据指令","Instructions"))) {
             ImGui::PushFont(mono,13);
@@ -320,10 +324,11 @@ void draw_ui(App& app,void* handle) {
         heading((result->region+"  /  "+result_version(*result)).c_str(),19);
         ImGui::SetCursorPosX(x);
         const auto methods=static_cast<size_t>(std::count_if(result->recipes.begin(),result->recipes.end(),[](const Recipe& recipe){return recipe.status==Status::Located && !recipe.body.empty();}));
+        const auto candidates=result->candidate_count();
         const std::string coverage=!result->code_total?tr("无可执行节","No executable sections"):
             result->code_valid<result->code_total?std::to_string(result->code_total-result->code_valid)+tr(" 字节代码缺失"," code bytes missing"):
             tr("代码完整","Code complete");
-        ImGui::TextDisabled(tr("已定位 %zu 项   ·   方法 %zu/%zu   ·   %s","%zu fields located   ·   methods %zu/%zu   ·   %s"),result->located_count(),methods,result->recipes.size(),coverage.c_str());
+        ImGui::TextDisabled(tr("已定位 %zu 项 · 候选 %zu 项 · 方法 %zu/%zu · %s","%zu fields located · %zu candidates · methods %zu/%zu · %s"),result->located_count(),candidates,methods,result->recipes.size(),coverage.c_str());
     } else { heading(tr("分析结果","Analysis results"),19); ImGui::SetCursorPosX(x); ImGui::TextDisabled(tr("字段、解码方法与可复制的更新参考","Fields, decode methods and copy-ready update references")); }
     const float body_y=(header_height+86)*s, body_h=size.y-body_y-64*s;
     ImGui::SetCursorPos(ImVec2(x,body_y));

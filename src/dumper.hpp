@@ -50,14 +50,26 @@ struct Evidence {
     uint64_t rva{};
     std::string instruction, bytes, rule;
 };
+enum class CorroborationStatus { None, SingleSource, VerifiedStatic, Conflict, MissingSecondary };
+std::string corroboration_key(CorroborationStatus status);
+CorroborationStatus parse_corroboration(const std::string& key);
+struct EvidenceTriState { std::string static_state, offline_state, live_state; };
 struct Field {
     std::string id, name, group, kind, consumer, note;
+    std::string anchor_layer, checklist_group;
+    CorroborationStatus corroboration{CorroborationStatus::None};
+    EvidenceTriState tri_state;
     std::optional<uint64_t> value, previous;
     std::string text;
     Status status{Status::Missing};
     bool hidden{};
     std::vector<Evidence> evidence;
 };
+inline constexpr std::array<const char*, 11> checklist_groups{{
+    "1. Game Resolution", "2. Direct Viewport", "3. Overlay Canvas", "4. Camera", "5. Input",
+    "6. Entity Discovery", "7. Crypto & Context", "8. Native Settings", "9. Artifact Identity",
+    "UniCore Raycast", "Skill / Ammo / Reload"}};
+std::string checklist_group(const Field& field);
 struct Recipe {
     std::string id, name, body, note;
     Status status{Status::Missing};
@@ -75,6 +87,7 @@ struct Result {
     const Field* field(const std::string& id) const;
     std::string value_text(const Field& field) const;
     size_t located_count() const;
+    size_t candidate_count() const;
 };
 
 Result scan(const Image& image, const fs::path& rules, const fs::path& runtime,

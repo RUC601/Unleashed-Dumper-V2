@@ -52,6 +52,123 @@ struct Hits {
     size_t length{};
     bool capped{};
 };
+
+struct DataStringReferenceHits {
+    std::vector<uint64_t> string_rvas;
+    std::vector<uint64_t> reference_rvas;
+};
+
+uint64_t little_endian_u64(const uint8_t* bytes) {
+    uint64_t value{};
+    for (unsigned index = 0; index < 8; ++index)
+        value |= uint64_t(bytes[index]) << (index * 8);
+    return value;
+}
+
+std::string byte_text(std::span<const uint8_t> bytes) {
+    std::ostringstream out;
+    static constexpr char digits[] = "0123456789ABCDEF";
+    for (size_t index = 0; index < bytes.size(); ++index) {
+        if (index) out << ' ';
+        out << digits[bytes[index] >> 4] << digits[bytes[index] & 15];
+    }
+    return out.str();
+}
+
+DataStringReferenceHits find_data_string_references(const Image& image, const std::string& text, std::stop_token stop, bool with_data_references = true) {
+    DataStringReferenceHits hits;
+    if (text.empty() || text.size() > 4096 || std::any_of(text.begin(), text.end(), [](unsigned char c) { return c == 0 || c > 127; }))
+        throw std::runtime_error("String anchors require 1..4096 non-NUL ASCII bytes");
+    Bytes needle(text.begin(), text.end());
+    needle.push_back(0);
+    for (const auto& section : image.sections) if (!(section.flags & IMAGE_SCN_MEM_EXECUTE)) {
+        for (const auto span : section.valid) {
+            const size_t end = static_cast<size_t>(span.offset) + span.size;
+            if (needle.size() > span.size) continue;
+            auto cursor = section.bytes.begin() + span.offset;
+            const auto limit = section.bytes.begin() + end;
+            while (cursor != limit) {
+                if (stop.stop_requested()) return hits;
+                auto found = std::search(cursor, limit, needle.begin(), needle.end());
+                if (found == limit) break;
+                hits.string_rvas.push_back(section.rva + static_cast<uint64_t>(found - section.bytes.begin()));
+                cursor = found + 1;
+                if (hits.string_rvas.size() > 16) return hits;
+            }
+        }
+    }
+    if (hits.string_rvas.size() != 1 || !with_data_references) return hits;
+    if (image.preferred_base > UINT64_MAX - hits.string_rvas.front()) return hits;
+    const auto target = image.preferred_base + hits.string_rvas.front();
+    for (const auto& section : image.sections) if (!(section.flags & IMAGE_SCN_MEM_EXECUTE)) {
+        for (const auto span : section.valid) {
+            const size_t end = static_cast<size_t>(span.offset) + span.size;
+            if (span.size < sizeof(uint64_t)) continue;
+            for (size_t offset = span.offset; offset + sizeof(uint64_t) <= end; ++offset) {
+                if (stop.stop_requested()) return hits;
+                if (little_endian_u64(section.bytes.data() + offset) == target) {
+                    hits.reference_rvas.push_back(section.rva + static_cast<uint64_t>(offset));
+                    if (hits.reference_rvas.size() > 16) return hits;
+                }
+            }
+        }
+    }
+    return hits;
+}
+
+bool extract_data_string_reference(Field& field, const json::Value& spec, const Image& image, std::stop_token stop) {
+    const auto text = json::text(spec, "string");
+    const auto hits = find_data_string_references(image, text, stop);
+    if (hits.string_rvas.empty()) {
+        field.note = stop.stop_requested() ? "已取消；字符串特征未完成" : "未找到数据字符串特征";
+        return false;
+    }
+    if (hits.string_rvas.size() != 1) {
+        field.status = Status::Ambiguous;
+        field.note = "数据字符串特征不唯一";
+        return false;
+    }
+    if (hits.reference_rvas.empty()) {
+        field.note = "未找到指向数据字符串的记录引用";
+        return false;
+    }
+    if (hits.reference_rvas.size() != 1) {
+        field.status = Status::Ambiguous;
+        field.note = "指向数据字符串的记录引用不唯一";
+        return false;
+    }
+    const auto reference = hits.reference_rvas.front();
+    auto value = reference;
+    auto address = reference;
+    size_t record_size = 8;
+    if (spec.HasMember("record_offset")) {
+        const auto& offset = spec["record_offset"];
+        const auto negative = offset.IsInt64() && offset.GetInt64() < 0;
+        const auto magnitude = negative ? uint64_t(-(offset.GetInt64() + 1)) + 1 : json::number(offset);
+        if ((negative && magnitude > reference) || (!negative && magnitude > UINT64_MAX - reference)) throw std::runtime_error("record_offset overflow");
+        address = negative ? reference - magnitude : reference + magnitude;
+        record_size = static_cast<size_t>(json::number(spec, "record_size", 8));
+        if (record_size != 1 && record_size != 2 && record_size != 4 && record_size != 8) throw std::runtime_error("record_size must be 1, 2, 4 or 8");
+        const auto bytes = image.at(address, record_size);
+        if (bytes.size() != record_size || std::none_of(image.sections.begin(), image.sections.end(), [&](const Section& section) { return !(section.flags & IMAGE_SCN_MEM_EXECUTE) && section.contains(address, record_size); })) {
+            field.status = Status::Unsupported; field.note = "记录偏移超出有效数据"; return false;
+        }
+        value = 0; for (size_t index = 0; index < bytes.size(); ++index) value |= uint64_t(bytes[index]) << (index * 8);
+        if (json::flag(spec, "record_value_is_va")) {
+            if (value < image.preferred_base || value - image.preferred_base >= image.image_size) throw std::runtime_error("Record pointer is outside the module");
+            value -= image.preferred_base;
+        }
+    }
+    field.value = value;
+    field.status = Status::Located;
+    field.note = "数据区唯一字符串引用已定位；行为未验证";
+    field.evidence.push_back({
+        address,
+        "data qword -> " + text,
+        byte_text(image.at(address, record_size)),
+        "data_string_ref:" + text});
+    return true;
+}
 Hits find(const Image& image, const Pattern& pattern, std::stop_token stop) {
     Hits hits;
     hits.length = pattern.bytes.size();
@@ -91,6 +208,7 @@ class Decoder {
     decltype(&cs_disasm) disasm_{};
     decltype(&cs_free) free_{};
     decltype(&cs_close) close_{};
+    decltype(&cs_reg_name) reg_name_{};
     template<class T> T symbol(const char* name) {
         auto pointer = GetProcAddress(dll_, name);
         if (!pointer) throw std::runtime_error(std::string("Capstone 缺少函数：") + name);
@@ -103,13 +221,16 @@ public:
         try {
             open_ = symbol<decltype(open_)>("cs_open"); option_ = symbol<decltype(option_)>("cs_option");
             disasm_ = symbol<decltype(disasm_)>("cs_disasm"); free_ = symbol<decltype(free_)>("cs_free"); close_ = symbol<decltype(close_)>("cs_close");
+            reg_name_ = symbol<decltype(reg_name_)>("cs_reg_name");
             if (open_(CS_ARCH_X86, CS_MODE_64, &handle_) != CS_ERR_OK || option_(handle_, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK)
                 throw std::runtime_error("Capstone 无法建立 x64 解码器");
         } catch (...) { if (handle_ && close_) close_(&handle_); FreeLibrary(dll_); dll_ = nullptr; throw; }
     }
     ~Decoder() { if (handle_) close_(&handle_); if (dll_) FreeLibrary(dll_); }
+    std::string register_name(unsigned reg) const { const auto* name = reg_name_(handle_, reg); return name ? name : ""; }
     cs_insn one(const Image& image, uint64_t rva, size_t remaining, cs_detail& detail) {
         auto bytes = image.at(rva, std::min<size_t>(15, remaining));
+        for (size_t size = std::min<size_t>(15, remaining); bytes.empty() && size > 1;) bytes = image.at(rva, --size);
         if (bytes.empty()) throw std::runtime_error("指令窗口未完整读取");
         cs_insn* decoded{};
         const auto count = disasm_(handle_, bytes.data(), bytes.size(), rva, 1, &decoded);
@@ -121,6 +242,401 @@ public:
         return instruction;
     }
 };
+
+struct Instruction {
+    cs_insn code{};
+    cs_detail detail{};
+};
+const json::Value& no_filter() { static const json::Value value(rapidjson::kObjectType); return value; }
+
+Evidence evidence(const cs_insn& instruction, const std::string& rule);
+bool resolved(const Field& field) {
+    return (field.status == Status::Located || field.status == Status::Candidate) && (field.value || !field.text.empty());
+}
+size_t bounded(const json::Value& spec, const char* key, size_t fallback, size_t maximum = 65536) {
+    const auto value = json::number(spec, key, fallback);
+    if (value > maximum) throw std::runtime_error(std::string("Extraction limit exceeded: ") + key);
+    return static_cast<size_t>(value);
+}
+std::vector<Instruction> decode_range(const Image& image, Decoder& decoder, uint64_t start, size_t size, std::stop_token stop = {}) {
+    std::vector<Instruction> result;
+    if (start >= image.image_size || size > image.image_size - start) return result;
+    uint64_t end = start;
+    for (const auto& section : image.sections) if (section.flags & IMAGE_SCN_MEM_EXECUTE)
+        for (const auto span : section.valid) {
+            const auto first = uint64_t(section.rva) + span.offset, last = first + span.size;
+            if (start >= first && start < last) end = std::min(start + size, last);
+        }
+    while (start < end && !stop.stop_requested()) {
+        Instruction decoded;
+        try { decoded.code = decoder.one(image, start, static_cast<size_t>(end - start), decoded.detail); }
+        catch (const std::exception&) { break; }
+        if (!decoded.code.size) break;
+        decoded.code.detail = nullptr;
+        start += decoded.code.size;
+        result.push_back(decoded);
+    }
+    return result;
+}
+std::optional<uint64_t> operand_capture(const Image& image, const Instruction& instruction, const std::string& mode, const json::Value& spec) {
+    if (mode == "rva") return instruction.code.address;
+    const auto& x = instruction.detail.x86;
+    std::set<uint64_t> values;
+    for (size_t index = 0; index < x.op_count; ++index) {
+        if (spec.HasMember("operand") && !spec["operand"].IsString() && json::number(spec, "operand") != index) continue;
+        const auto& op = x.operands[index];
+        if (mode == "imm" && op.type == X86_OP_IMM) values.insert(static_cast<uint64_t>(op.imm));
+        else if (mode == "mem" && op.type == X86_OP_MEM && op.mem.base != X86_REG_RIP && op.mem.disp >= 0) values.insert(static_cast<uint64_t>(op.mem.disp));
+        else if (mode == "rip" && op.type == X86_OP_MEM && op.mem.base == X86_REG_RIP) {
+            const auto target = static_cast<int64_t>(instruction.code.address + instruction.code.size) + op.mem.disp;
+            if (target >= 0 && static_cast<uint64_t>(target) < image.image_size) values.insert(static_cast<uint64_t>(target));
+        } else if (mode == "call_target" && (instruction.code.bytes[0] == 0xE8 || instruction.code.bytes[0] == 0xE9) && instruction.code.size == 5 && op.type == X86_OP_IMM) {
+            if (op.imm >= 0 && static_cast<uint64_t>(op.imm) < image.image_size) values.insert(static_cast<uint64_t>(op.imm));
+        }
+    }
+    if (values.size() == 1) return *values.begin();
+    return std::nullopt;
+}
+bool instruction_matches(const Image& image, const Instruction& instruction, Decoder& decoder, const json::Value& spec) {
+    if (spec.HasMember("mnemonic")) {
+        const auto& mnemonic = spec["mnemonic"];
+        bool match = mnemonic.IsString() && std::string(instruction.code.mnemonic) == mnemonic.GetString();
+        if (mnemonic.IsArray()) for (const auto& item : mnemonic.GetArray())
+            if (item.IsString() && std::string(instruction.code.mnemonic) == item.GetString()) match = true;
+        if (!match) return false;
+    }
+    const auto& x = instruction.detail.x86;
+    if (spec.HasMember("imm_size") && x.encoding.imm_size != json::number(spec, "imm_size")) return false;
+    bool memory = !spec.HasMember("mem_disp") && !json::flag(spec, "non_stack_mem") && !json::flag(spec, "rip_mem") && !spec.HasMember("rip_target_in_section");
+    bool immediate = !spec.HasMember("imm_value") && !spec.HasMember("imm_mask") && !spec.HasMember("imm_prefix");
+    bool reg = !spec.HasMember("register");
+    for (size_t index = 0; index < x.op_count; ++index) {
+        if (spec.HasMember("operand") && !spec["operand"].IsString() && json::number(spec, "operand") != index) continue;
+        const auto& op = x.operands[index];
+        if (op.type == X86_OP_MEM) {
+            bool okay = !spec.HasMember("mem_disp") || static_cast<uint64_t>(op.mem.disp) == json::number(spec, "mem_disp");
+            if (json::flag(spec, "non_stack_mem")) okay = okay && op.mem.base != X86_REG_RSP && op.mem.base != X86_REG_RBP && op.mem.base != X86_REG_ESP && op.mem.base != X86_REG_EBP && op.mem.base != X86_REG_RIP;
+            if (json::flag(spec, "rip_mem")) okay = okay && op.mem.base == X86_REG_RIP;
+            if (spec.HasMember("rip_target_in_section")) {
+                bool section_match = false;
+                const auto target = static_cast<int64_t>(instruction.code.address + instruction.code.size) + op.mem.disp;
+                for (const auto& section : image.sections) if (target >= 0 && section.contains(static_cast<uint64_t>(target), 1)) {
+                    const auto& filter = spec["rip_target_in_section"];
+                    section_match = (filter.IsBool() && filter.GetBool()) || (filter.IsString() && section.name == filter.GetString());
+                }
+                okay = okay && op.mem.base == X86_REG_RIP && section_match;
+            }
+            memory = memory || okay;
+            if (spec.HasMember("register")) reg = reg || decoder.register_name(op.mem.base) == json::text(spec, "register") || decoder.register_name(op.mem.index) == json::text(spec, "register");
+        } else if (op.type == X86_OP_IMM) {
+            const auto value = static_cast<uint64_t>(op.imm);
+            bool okay = !spec.HasMember("imm_value") || value == json::number(spec, "imm_value");
+            if (spec.HasMember("imm_mask") || spec.HasMember("imm_prefix")) {
+                if (!spec.HasMember("imm_prefix")) throw std::runtime_error("imm_mask requires imm_prefix");
+                const auto mask = json::number(spec, "imm_mask", UINT64_MAX);
+                okay = okay && (value & mask) == (json::number(spec, "imm_prefix") & mask);
+            }
+            immediate = immediate || okay;
+        } else if (op.type == X86_OP_REG && spec.HasMember("register")) reg = reg || decoder.register_name(op.reg) == json::text(spec, "register");
+    }
+    return memory && immediate && reg;
+}
+struct Capture { uint64_t value{}; std::vector<Evidence> evidence; };
+bool accept_captures(Field& field, const std::vector<Capture>& captures, bool distinct_matches = false) {
+    std::set<uint64_t> values;
+    for (const auto& capture : captures) values.insert(capture.value);
+    if (captures.empty()) { field.note = "No instruction matched the extraction filters"; return false; }
+    if (values.size() > 1 || (distinct_matches && captures.size() > 1)) {
+        field.status = Status::Ambiguous; field.value.reset(); field.text.clear(); field.note = "Multiple independent instruction matches; none was selected"; return false;
+    }
+    field.value = captures.front().value;
+    for (const auto& capture : captures) for (const auto& item : capture.evidence)
+        if (field.evidence.size() < 256 && std::none_of(field.evidence.begin(), field.evidence.end(), [&](const Evidence& e) { return e.rva == item.rva && e.rule == item.rule; })) field.evidence.push_back(item);
+    field.note = "Extracted from current instructions; live acceptance not executed";
+    return true;
+}
+// Preceding windows must decode all the way to the known instruction boundary.
+// This avoids choosing a single arbitrary byte alignment before a CALL or LEA.
+std::vector<Instruction> around_anchor(const Image& image, Decoder& decoder, uint64_t anchor, size_t before, size_t after, std::stop_token stop) {
+    std::map<uint64_t, Instruction> matches;
+    const auto first = anchor >= before ? anchor - before : 0;
+    for (auto start = first; start < anchor && !stop.stop_requested(); ++start) {
+        const auto instructions = decode_range(image, decoder, start, static_cast<size_t>(anchor - start), stop);
+        if (!instructions.empty() && instructions.back().code.address + instructions.back().code.size == anchor) matches.emplace(start, instructions.front());
+    }
+    if (anchor < image.image_size) for (const auto& instruction : decode_range(image, decoder, anchor, std::min<size_t>(after, image.image_size - anchor), stop)) matches.emplace(instruction.code.address, instruction);
+    std::vector<Instruction> result;
+    for (const auto& [rva, instruction] : matches) { (void)rva; result.push_back(instruction); }
+    return result;
+}
+using CallerCache = std::map<uint64_t, std::vector<uint64_t>>;
+const std::vector<uint64_t>& direct_callers(const Image& image, uint64_t target, CallerCache& cache, std::stop_token stop) {
+    const auto found = cache.find(target);
+    if (found != cache.end()) return found->second;
+    std::vector<uint64_t> sites;
+    for (const auto& section : image.sections) if (section.flags & IMAGE_SCN_MEM_EXECUTE) for (const auto span : section.valid) {
+        const auto end = size_t(span.offset) + span.size;
+        for (size_t offset = span.offset; offset + 5 <= end; ++offset) {
+            if ((offset & 0xFFFF) == 0 && stop.stop_requested()) return cache.emplace(target, std::move(sites)).first->second;
+            if (section.bytes[offset] != 0xE8) continue;
+            int32_t displacement{}; std::memcpy(&displacement, section.bytes.data() + offset + 1, sizeof(displacement));
+            const auto rva = uint64_t(section.rva) + offset;
+            if (static_cast<int64_t>(rva + 5) + displacement == static_cast<int64_t>(target)) sites.push_back(rva);
+        }
+    }
+    return cache.emplace(target, std::move(sites)).first->second;
+}
+bool extract_call_target(Field& field, const json::Value& spec, const Image& image, Decoder& decoder, uint64_t root, CallerCache& cache, std::stop_token stop) {
+    const auto offset = bounded(spec, "offset", 0);
+    if (root >= image.image_size || offset >= image.image_size - root) throw std::runtime_error("CALL window is outside the module");
+    const auto start = root + offset;
+    const auto size = spec.HasMember("offset") && !spec.HasMember("window_size") ? size_t(5) : bounded(spec, "window_size", 96);
+    std::vector<Instruction> calls;
+    for (const auto& instruction : decode_range(image, decoder, start, std::min<size_t>(size, image.image_size - start), stop)) {
+        if (spec.HasMember("offset") && instruction.code.address != start) break;
+        if (operand_capture(image, instruction, "call_target", spec) && instruction_matches(image, instruction, decoder, spec)) calls.push_back(instruction);
+    }
+    if (calls.empty()) { field.note = "No direct CALL/JMP matched"; return false; }
+    size_t index{};
+    if (spec.HasMember("call_index")) index = bounded(spec, "call_index", 0);
+    else if (calls.size() != 1) { field.status = Status::Ambiguous; field.note = "Multiple CALL/JMP targets; specify call_index or offset"; return false; }
+    if (index >= calls.size()) { field.note = "call_index is outside the matched calls"; return false; }
+    const auto target = *operand_capture(image, calls[index], "call_target", spec);
+    const auto& sites = direct_callers(image, target, cache, stop);
+    field.evidence.push_back(evidence(calls[index].code, "call_target; direct_callers=" + std::to_string(sites.size())));
+    if ((spec.HasMember("min_callers") && sites.size() < json::number(spec, "min_callers")) || (spec.HasMember("max_callers") && sites.size() > json::number(spec, "max_callers"))) {
+        field.status = Status::Unsupported; field.note = "Direct CALL topology count is outside the configured range"; return false;
+    }
+    field.value = target; field.note = "Direct CALL/JMP target; direct_callers=" + std::to_string(sites.size()); return true;
+}
+bool extract_caller(Field& field, const json::Value& spec, const Image& image, Decoder& decoder, uint64_t target, CallerCache& cache, std::stop_token stop) {
+    const auto& sites = direct_callers(image, target, cache, stop);
+    const auto before = bounded(spec, "window_before", 32, 4096), after = bounded(spec, "window_after", 32, 4096);
+    const auto mode = json::text(spec, "capture", spec.HasMember("operand") && spec["operand"].IsString() ? json::text(spec, "operand") : "mem");
+    const auto& filter = spec.HasMember("filter") ? json::get(spec, "filter") : spec;
+    std::vector<Capture> captures;
+    for (const auto site : sites) {
+        for (const auto& instruction : around_anchor(image, decoder, site, before, 5 + after, stop)) if (instruction_matches(image, instruction, decoder, filter))
+            if (auto value = operand_capture(image, instruction, mode, filter)) {
+                const auto key = "caller_extract; direct_callers=" + std::to_string(sites.size());
+                auto call = decode_range(image, decoder, site, 5, stop);
+                Capture capture{*value, {evidence(instruction.code, key)}};
+                if (!call.empty()) capture.evidence.push_back(evidence(call.front().code, key));
+                captures.push_back(std::move(capture));
+            }
+        if (stop.stop_requested()) break;
+    }
+    const auto okay = accept_captures(field, captures);
+    field.note += "; direct_callers=" + std::to_string(sites.size()); return okay;
+}
+bool extract_string_code_ref(Field& field, const json::Value& spec, const Image& image, Decoder& decoder, std::stop_token stop) {
+    std::vector<uint64_t> anchors;
+    const auto text = json::text(spec, "string");
+    std::optional<uint64_t> string_rva;
+    if (!text.empty()) {
+        const auto strings = find_data_string_references(image, text, stop, false).string_rvas;
+        if (strings.size() != 1) { field.status = strings.empty() ? Status::Missing : Status::Ambiguous; field.note = "String anchor must be unique in non-executable sections"; return false; }
+        string_rva = strings.front();
+    } else if (!spec.HasMember("value_imm32")) throw std::runtime_error("string_code_ref requires string or value_imm32");
+    for (const auto& section : image.sections) if (section.flags & IMAGE_SCN_MEM_EXECUTE) for (const auto span : section.valid) {
+        const auto end = size_t(span.offset) + span.size;
+        for (size_t offset = span.offset; offset < end; ++offset) {
+            if ((offset & 0xFFFF) == 0 && stop.stop_requested()) return false;
+            // Only decode plausible LEA prefixes or bytes containing the imm32 seed.
+            const auto byte = section.bytes[offset];
+            if (string_rva) {
+                const auto prefix = byte >= 0x40 && byte <= 0x4F ? size_t(1) : size_t(0);
+                if (offset + prefix + 2 > end || section.bytes[offset + prefix] != 0x8D || (section.bytes[offset + prefix + 1] & 0xC7) != 0x05) continue;
+            }
+            if (!string_rva) {
+                if (offset + 4 > end) break;
+                uint32_t literal{}; std::memcpy(&literal, section.bytes.data() + offset, 4);
+                if (literal != json::number(spec, "value_imm32")) continue;
+                for (size_t back = 1; back <= 11 && offset >= span.offset + back; ++back) {
+                    const auto rva = uint64_t(section.rva) + offset - back;
+                    auto decoded = decode_range(image, decoder, rva, std::min<size_t>(15, end - offset + back), stop);
+                    if (!decoded.empty() && decoded.front().detail.x86.encoding.imm_size == 4 && rva + decoded.front().detail.x86.encoding.imm_offset == section.rva + offset) anchors.push_back(rva);
+                }
+                continue;
+            }
+            const auto rva = uint64_t(section.rva) + offset;
+            auto decoded = decode_range(image, decoder, rva, std::min<size_t>(15, end - offset), stop);
+            if (decoded.empty() || decoded.front().code.id != X86_INS_LEA) continue;
+            const auto value = operand_capture(image, decoded.front(), "rip", no_filter());
+            if (value && *value == *string_rva) anchors.push_back(rva);
+        }
+    }
+    std::sort(anchors.begin(), anchors.end()); anchors.erase(std::unique(anchors.begin(), anchors.end()), anchors.end());
+    // A REX prefix and its following opcode are the same LEA, not two anchors.
+    const auto all_anchors = anchors;
+    std::erase_if(anchors, [&](uint64_t rva) {
+        const auto prefix = rva ? image.at(rva - 1, 1) : std::span<const uint8_t>{};
+        return !prefix.empty() && std::binary_search(all_anchors.begin(), all_anchors.end(), rva - 1) && prefix[0] >= 0x40 && prefix[0] <= 0x4F;
+    });
+    const auto before = bounded(spec, "window_before", 0, 4096), after = bounded(spec, "window_after", 96, 4096);
+    const auto mode = json::text(spec, "capture", spec.HasMember("operand") && spec["operand"].IsString() ? json::text(spec, "operand") : "rip");
+    const auto& filter = spec.HasMember("filter") ? json::get(spec, "filter") : spec;
+    std::vector<Capture> captures; size_t matching_anchors{};
+    for (const auto anchor : anchors) {
+        const auto initial_size = decode_range(image, decoder, anchor, 15, stop);
+        if (initial_size.empty()) continue;
+        bool matched = false;
+        for (const auto& instruction : around_anchor(image, decoder, anchor, before, initial_size.front().code.size + after, stop)) {
+            if (json::flag(spec, "exclude_anchor") && instruction.code.address == anchor) continue;
+            if (instruction_matches(image, instruction, decoder, filter)) if (auto value = operand_capture(image, instruction, mode, filter)) {
+                captures.push_back({*value, {evidence(initial_size.front().code, "string_code_ref:" + text), evidence(instruction.code, "string_code_ref extraction")}}); matched = true;
+            }
+        }
+        if (matched) ++matching_anchors;
+    }
+    if (matching_anchors > 1) { field.status = Status::Ambiguous; field.note = "Multiple code references remain after instruction filters"; return false; }
+    return accept_captures(field, captures);
+}
+bool same_register(Decoder& decoder, unsigned left, unsigned right) {
+    auto family = [&](unsigned reg) {
+        auto name = decoder.register_name(reg);
+        for (const auto* group : {"rax eax ax al ah", "rbx ebx bx bl bh", "rcx ecx cx cl ch", "rdx edx dx dl dh", "rsi esi si sil", "rdi edi di dil", "rsp esp sp spl", "rbp ebp bp bpl"}) {
+            std::istringstream names(group); std::string item; names >> item; const auto base = item;
+            do { if (name == item) return base; } while (names >> item);
+        }
+        if (name.size() >= 2 && name[0] == 'r' && std::isdigit(static_cast<unsigned char>(name[1])) && (name.back() == 'd' || name.back() == 'w' || name.back() == 'b')) name.pop_back();
+        return name;
+    };
+    return left && right && family(left) == family(right);
+}
+bool extract_vtable(Field& field, const json::Value& spec, const Image& image, Decoder& decoder, uint64_t root, std::stop_token stop) {
+    if (root >= image.image_size) throw std::runtime_error("Constructor is outside the module");
+    auto instructions = decode_range(image, decoder, root, std::min<size_t>(bounded(spec, "window_size", 0x180), image.image_size - root), stop);
+    const auto returned = std::find_if(instructions.begin(), instructions.end(), [](const Instruction& instruction) { return instruction.code.id == X86_INS_RET; });
+    if (returned != instructions.end()) instructions.erase(returned + 1, instructions.end());
+    const auto gap = bounded(spec, "max_gap", 6, 64);
+    std::vector<Capture> writes; std::optional<unsigned> object_base;
+    for (size_t index = 0; index < instructions.size(); ++index) {
+        const auto& lea = instructions[index]; const auto& x = lea.detail.x86;
+        if (lea.code.id != X86_INS_LEA || x.op_count != 2 || x.operands[0].type != X86_OP_REG) continue;
+        const auto target = operand_capture(image, lea, "rip", no_filter());
+        if (!target || std::none_of(image.sections.begin(), image.sections.end(), [&](const Section& s) { return !(s.flags & IMAGE_SCN_MEM_EXECUTE) && s.contains(*target, 8); })) continue;
+        const auto reg = x.operands[0].reg;
+        for (size_t next = index + 1; next < instructions.size() && next <= index + gap + 1; ++next) {
+            const auto& store = instructions[next]; const auto& y = store.detail.x86;
+            if (store.code.id == X86_INS_MOV && y.op_count == 2 && y.operands[0].type == X86_OP_MEM && y.operands[1].type == X86_OP_REG && y.operands[1].reg == reg && y.operands[0].mem.disp >= 0 && static_cast<uint64_t>(y.operands[0].mem.disp) == json::number(spec, "this_offset", 0) && y.operands[0].mem.index == X86_REG_INVALID && y.operands[0].mem.base != X86_REG_INVALID && y.operands[0].mem.base != X86_REG_RIP && y.operands[0].mem.base != X86_REG_RSP && y.operands[0].mem.base != X86_REG_RBP && y.operands[0].size == 8) {
+                if (object_base && !same_register(decoder, *object_base, y.operands[0].mem.base)) { field.status = Status::Ambiguous; field.note = "Vtable writes target different objects"; return false; }
+                object_base = y.operands[0].mem.base;
+                writes.push_back({*target, {evidence(lea.code, "vtable_write LEA"), evidence(store.code, "vtable_write [this]")}}); break;
+            }
+            bool clobbered = store.code.id == X86_INS_CALL || store.code.id == X86_INS_JMP || store.code.id == X86_INS_RET;
+            for (size_t operand = 0; operand < y.op_count; ++operand) if (y.operands[operand].type == X86_OP_REG && (y.operands[operand].access & CS_AC_WRITE) && same_register(decoder, reg, y.operands[operand].reg)) clobbered = true;
+            if (clobbered) break;
+        }
+    }
+    if (writes.empty()) { field.note = "No LEA followed by a vtable write to [this]"; return false; }
+    const auto which = json::text(spec, "which", "first");
+    if (which != "first" && which != "last") throw std::runtime_error("vtable_write which must be first or last");
+    if (spec.HasMember("delta_from_first") && (writes.size() < 2 || writes.back().value < writes.front().value || writes.back().value - writes.front().value != json::number(spec, "delta_from_first"))) {
+        field.status = Status::Unsupported; field.note = "Base/final vtable write delta mismatch"; return false;
+    }
+    field.value = which == "last" ? writes.back().value : writes.front().value;
+    field.evidence = writes.front().evidence;
+    if (writes.size() > 1) field.evidence.insert(field.evidence.end(), writes.back().evidence.begin(), writes.back().evidence.end());
+    field.note = "Vtable LEA and [this] stores verified in constructor order"; return true;
+}
+bool extract_semantic(Field& field, const json::Value& spec, const Image& image, Decoder& decoder, std::vector<uint64_t> roots, std::stop_token stop) {
+    const auto& steps = json::array(spec, "steps");
+    if (steps.Empty() || steps.Size() > 64) throw std::runtime_error("Semantic skeleton requires 1..64 steps");
+    const auto window = bounded(spec, "window_size", 0x200);
+    const bool seeded = roots.empty() && (spec.HasMember("seed_disp") || spec.HasMember("seed_imm64"));
+    if (seeded) {
+        const bool immediate = spec.HasMember("seed_imm64");
+        const auto seed = json::number(spec, immediate ? "seed_imm64" : "seed_disp");
+        Bytes needle(immediate ? 8 : 4); for (size_t byte = 0; byte < needle.size(); ++byte) needle[byte] = static_cast<uint8_t>(seed >> (byte * 8));
+        for (const auto& section : image.sections) if (section.flags & IMAGE_SCN_MEM_EXECUTE) for (const auto span : section.valid) {
+            auto cursor = section.bytes.begin() + span.offset; const auto end = cursor + span.size;
+            while (cursor != end && !stop.stop_requested()) {
+                const auto found = std::search(cursor, end, needle.begin(), needle.end()); if (found == end) break;
+                const auto position = static_cast<size_t>(found - section.bytes.begin()); cursor = found + 1;
+                for (size_t back = 1; back <= 14 && position >= span.offset + back; ++back) {
+                    auto code = decode_range(image, decoder, section.rva + position - back, std::min<size_t>(15, span.offset + span.size - position + back), stop);
+                    if (code.empty()) continue;
+                    const auto& x = code.front().detail.x86;
+                    if ((immediate && x.encoding.imm_offset == back && x.encoding.imm_size == 8) || (!immediate && x.encoding.disp_offset == back && x.encoding.disp_size == 4)) roots.push_back(code.front().code.address);
+                }
+            }
+        }
+    }
+    std::sort(roots.begin(), roots.end()); roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+    if (roots.empty()) { field.note = "Semantic skeleton has no resolved anchor or seed"; return false; }
+    const auto seed_sites = roots;
+    if (seeded) {
+        const auto before = bounded(spec, "window_before", 96, 4096);
+        std::set<uint64_t> starts;
+        for (const auto seed : seed_sites) {
+            auto first = seed >= before ? seed - before : 0;
+            for (auto start = first; start <= seed && !stop.stop_requested(); ++start) {
+                auto prefix = decode_range(image, decoder, start, static_cast<size_t>(seed - start), stop);
+                if (start != seed && (prefix.empty() || prefix.back().code.address + prefix.back().code.size != seed)) continue;
+                auto initial = decode_range(image, decoder, start, std::min<size_t>(15, image.image_size - start), stop);
+                if (!initial.empty() && instruction_matches(image, initial.front(), decoder, steps[0])) starts.insert(start);
+            }
+        }
+        roots.assign(starts.begin(), starts.end());
+        const auto candidates = roots;
+        std::erase_if(roots, [&](uint64_t start) {
+            if (!start || !std::binary_search(candidates.begin(), candidates.end(), start - 1)) return false;
+            const auto prefix = image.at(start - 1, 1);
+            if (prefix.empty() || !((prefix[0] >= 0x40 && prefix[0] <= 0x4F) || prefix[0] == 0x66 || prefix[0] == 0x67 || prefix[0] == 0xF2 || prefix[0] == 0xF3)) return false;
+            const auto earlier = decode_range(image, decoder, start - 1, std::min<size_t>(15, image.image_size - start + 1), stop);
+            const auto current = decode_range(image, decoder, start, std::min<size_t>(15, image.image_size - start), stop);
+            return !earlier.empty() && !current.empty() && earlier.front().code.address + earlier.front().code.size == current.front().code.address + current.front().code.size;
+        });
+    }
+    std::set<std::vector<uint64_t>> matched_paths; std::vector<Capture> captures;
+    size_t attempts{};
+    for (const auto root : roots) {
+        if (root >= image.image_size || stop.stop_requested()) break;
+        const auto instructions = decode_range(image, decoder, root, std::min<size_t>(bounded(spec, "decode_size", window), image.image_size - root), stop);
+        std::vector<size_t> path;
+        std::function<void(size_t, size_t)> match = [&](size_t step_index, size_t cursor) {
+            if (stop.stop_requested() || matched_paths.size() > 1) return;
+            if (++attempts > 1000000) throw std::runtime_error("Semantic skeleton search limit exceeded; narrow the anchor");
+            if (step_index == steps.Size()) {
+                if (seeded && std::none_of(path.begin(), path.end(), [&](size_t index) { return std::binary_search(seed_sites.begin(), seed_sites.end(), instructions[index].code.address); })) return;
+                std::vector<uint64_t> addresses; for (const auto index : path) addresses.push_back(instructions[index].code.address);
+                if (!matched_paths.insert(addresses).second) return;
+                std::optional<size_t> capture_step;
+                if (spec.HasMember("capture_step")) { capture_step = bounded(spec, "capture_step", 0, 63); if (*capture_step >= path.size()) throw std::runtime_error("capture_step is outside steps"); }
+                else {
+                    for (size_t index = 0; index < steps.Size(); ++index) if (json::text(steps[static_cast<rapidjson::SizeType>(index)], "bind_field") == field.id) capture_step = index;
+                    if (!capture_step) for (size_t index = 0; index < steps.Size(); ++index) {
+                        const auto& step = steps[static_cast<rapidjson::SizeType>(index)];
+                        if (step.HasMember("capture") && !step.HasMember("bind_field")) {
+                            if (capture_step) throw std::runtime_error("Multiple captures require capture_step or bind_field");
+                            capture_step = index;
+                        }
+                    }
+                }
+                const auto index = capture_step.value_or(0); const auto& step = steps[static_cast<rapidjson::SizeType>(index)];
+                const auto mode = json::text(spec, "capture", json::text(step, "capture", "rva"));
+                auto value = operand_capture(image, instructions[path[index]], mode, step);
+                if (!value) return;
+                Capture capture{*value, {}};
+                for (const auto address_index : path) capture.evidence.push_back(evidence(instructions[address_index].code, "semantic_skeleton:" + field.id));
+                captures.push_back(std::move(capture)); return;
+            }
+            const auto& step = steps[static_cast<rapidjson::SizeType>(step_index)];
+            const auto gap = step_index ? bounded(step, "max_gap", 6, 64) : size_t(0);
+            for (size_t index = cursor; index < instructions.size() && index - cursor <= gap; ++index) if (instruction_matches(image, instructions[index], decoder, step)) {
+                path.push_back(index); match(step_index + 1, index + 1); path.pop_back();
+            }
+        };
+        for (size_t index = 0; index < instructions.size() && matched_paths.size() <= 1; ++index) {
+            if (seeded && index != 0) break;
+            match(0, index);
+        }
+        if (matched_paths.size() > 1) break;
+    }
+    if (matched_paths.size() > 1) { field.status = Status::Ambiguous; field.note = "Multiple semantic skeleton instruction paths; none was selected"; return false; }
+    return accept_captures(field, captures, true);
+}
 
 Evidence evidence(const cs_insn& instruction, const std::string& rule) {
     Evidence result;
@@ -236,6 +752,23 @@ Status parse_status(const std::string& s) {
     if (s == "unsupported") return Status::Unsupported;
     throw std::runtime_error("保存结果中的字段状态无效");
 }
+std::string corroboration_key(CorroborationStatus status) {
+    switch (status) {
+    case CorroborationStatus::SingleSource: return "single_source";
+    case CorroborationStatus::VerifiedStatic: return "verified_static";
+    case CorroborationStatus::Conflict: return "conflict";
+    case CorroborationStatus::MissingSecondary: return "missing_secondary";
+    default: return "none";
+    }
+}
+CorroborationStatus parse_corroboration(const std::string& key) {
+    if (key == "single_source") return CorroborationStatus::SingleSource;
+    if (key == "verified_static") return CorroborationStatus::VerifiedStatic;
+    if (key == "conflict") return CorroborationStatus::Conflict;
+    if (key == "missing_secondary") return CorroborationStatus::MissingSecondary;
+    if (key == "none" || key.empty()) return CorroborationStatus::None;
+    throw std::runtime_error("结果中的 corroboration 状态无效");
+}
 const Field* Result::field(const std::string& id) const {
     const auto it = std::find_if(fields.begin(), fields.end(), [&](const Field& f) { return f.id == id; });
     return it == fields.end() ? nullptr : &*it;
@@ -243,6 +776,9 @@ const Field* Result::field(const std::string& id) const {
 std::string Result::value_text(const Field& field) const { return field.value ? hex(*field.value) : field.text; }
 size_t Result::located_count() const {
     return std::count_if(fields.begin(), fields.end(), [](const Field& f) { return !f.hidden && f.status == Status::Located; });
+}
+size_t Result::candidate_count() const {
+    return std::count_if(fields.begin(), fields.end(), [](const Field& f) { return !f.hidden && f.status == Status::Candidate; });
 }
 
 Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, const std::string& region, std::stop_token stop, const Progress& progress) {
@@ -292,7 +828,7 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
     std::map<std::string, Hits> matches;
     std::map<std::string, Pattern> compiled;
     const auto& pattern_rows = json::get(profile, "patterns");
-    if (!pattern_rows.IsArray() || pattern_rows.Size() > 128) throw std::runtime_error("规则特征列表无效");
+    if (!pattern_rows.IsArray() || pattern_rows.Size() > 256) throw std::runtime_error("规则特征列表无效");
     size_t index{};
     for (const auto& row : pattern_rows.GetArray()) {
         if (stop.stop_requested() || image.cancelled) break;
@@ -329,15 +865,75 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
         }
     }
     const bool complete = image.code_complete() && !stop.stop_requested() && !image.cancelled;
+    CallerCache callers;
     const auto& fields = json::get(profile, "fields");
-    if (!fields.IsArray() || fields.Size() > 512) throw std::runtime_error("规则字段列表无效");
+    if (!fields.IsArray() || fields.Size() > 1024) throw std::runtime_error("规则字段列表无效");
+    std::set<std::string> field_ids;
     for (const auto& spec : fields.GetArray()) {
         Field field;
         field.id = json::text(spec, "id"); field.name = json::text(spec, "name", field.id); field.group = json::text(spec, "group");
+        if (field.id.empty() || !field_ids.insert(field.id).second) throw std::runtime_error("Empty or duplicate extraction field id");
         field.kind = json::text(spec, "kind"); field.consumer = json::text(spec, "consumer"); field.hidden = json::flag(spec, "hidden");
+        field.anchor_layer = json::text(spec, "anchor_layer", json::text(spec, "anchor_source"));
+        field.checklist_group = json::text(spec, "checklist_group");
+        field.checklist_group = checklist_group(field);
         if (spec.HasMember("baseline")) field.previous = json::number(spec, "baseline");
         const auto mode = json::text(spec, "extract");
-        if (mode == "difference") {
+        if (field.anchor_layer.empty()) {
+            if (mode == "data_string_ref" || mode == "string_code_ref") field.anchor_layer = "layer1:" + mode;
+            else if (mode == "call_target" || mode == "caller_extract" || mode == "vtable_write" || mode == "referenced") field.anchor_layer = "layer2:" + mode;
+            else if (mode == "semantic_skeleton") field.anchor_layer = "layer3:" + mode;
+            else field.anchor_layer = mode.empty() ? "unconnected" : "pattern:" + json::text(spec, "rule", mode);
+        }
+        if (stop.stop_requested() || image.cancelled) {
+            field.note = "Cancelled; extraction not executed";
+        } else if (json::text(spec, "status") == "unsupported") {
+            field.status = Status::Unsupported; field.note = json::text(spec, "note", "未支持的契约占位字段");
+        } else if (mode == "data_string_ref") {
+            try { extract_data_string_reference(field, spec, image, stop); } catch (const std::exception& error) { field.status = Status::Unsupported; field.note = error.what(); }
+        } else if (mode == "string_code_ref") {
+            try { extract_string_code_ref(field, spec, image, decoder, stop); } catch (const std::exception& error) { field.status = Status::Unsupported; field.note = error.what(); }
+        } else if (mode == "call_target" || mode == "caller_extract" || mode == "vtable_write" || mode == "semantic_skeleton") {
+            try {
+                std::vector<uint64_t> roots;
+                const auto* reference = result.field(json::text(spec, "reference"));
+                if (spec.HasMember("reference")) {
+                    if (!reference || !resolved(*reference) || !reference->value) {
+                        field.status = reference && reference->status == Status::Ambiguous ? Status::Ambiguous : Status::Unsupported;
+                        throw std::runtime_error("Reference anchor was not uniquely recovered");
+                    }
+                    roots.push_back(*reference->value);
+                    if (mode == "semantic_skeleton" && spec.HasMember("rule")) {
+                        roots.clear();
+                        const auto found = matches.find(json::text(spec, "rule"));
+                        const auto scope = bounded(spec, "window_size", 0x200);
+                        if (found != matches.end()) {
+                            if (found->second.capped) { field.status = Status::Ambiguous; throw std::runtime_error("Scoped semantic anchor search was capped"); }
+                            for (const auto rva : found->second.rvas) if (rva >= *reference->value && rva - *reference->value < scope) roots.push_back(rva);
+                        }
+                        if (roots.empty()) throw std::runtime_error("Semantic byte anchor was not found inside the referenced window");
+                    }
+                } else if (spec.HasMember("rule")) {
+                    const auto found = matches.find(json::text(spec, "rule"));
+                    if (found == matches.end() || found->second.rvas.empty()) throw std::runtime_error("Pattern anchor was not found");
+                    if (found->second.capped || (mode != "semantic_skeleton" && found->second.rvas.size() != 1)) {
+                        field.status = Status::Ambiguous; throw std::runtime_error("Pattern anchor is ambiguous");
+                    }
+                    roots = found->second.rvas;
+                }
+                if (mode == "semantic_skeleton") extract_semantic(field, spec, image, decoder, roots, stop);
+                else {
+                    if (roots.size() != 1) throw std::runtime_error("Extraction requires one reference or rule anchor");
+                    if (mode == "call_target") extract_call_target(field, spec, image, decoder, roots.front(), callers, stop);
+                    else if (mode == "caller_extract") extract_caller(field, spec, image, decoder, roots.front(), callers, stop);
+                    else extract_vtable(field, spec, image, decoder, roots.front(), stop);
+                }
+                if (field.value) field.status = complete && (!reference || reference->status == Status::Located) ? Status::Located : Status::Candidate;
+            } catch (const std::exception& error) {
+                if (field.status != Status::Ambiguous) field.status = Status::Unsupported;
+                field.value.reset(); field.text.clear(); field.note = error.what();
+            }
+        } else if (mode == "difference") {
             const auto* a = result.field(json::text(spec, "left")), *b = result.field(json::text(spec, "right"));
             if (a && b && a->value && b->value && *a->value >= *b->value &&
                 (a->status == Status::Located || a->status == Status::Candidate) && (b->status == Status::Located || b->status == Status::Candidate)) {
@@ -375,16 +971,24 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
             }
         } else {
             const auto it = matches.find(json::text(spec, "rule"));
-            if (it == matches.end() || it->second.rvas.empty()) field.note = stop.stop_requested() || image.cancelled ? "已取消；该项未完成" : "当前字节中未找到该方法";
-            else if (it->second.rvas.size() > 1 || it->second.capped) { field.status = Status::Ambiguous; field.note = "找到多个代码窗口，未选择其中一个"; }
+            const Hits* selected_hits = it == matches.end() ? nullptr : &it->second;
+            if (!selected_hits || selected_hits->rvas.empty()) {
+                const auto configuredNote = json::text(spec, "note");
+                field.note = configuredNote.empty()
+                    ? (stop.stop_requested() || image.cancelled ? "已取消；该项未完成" : "当前字节中未找到该方法")
+                    : configuredNote;
+            }
+            else if (selected_hits->rvas.size() > 1 || selected_hits->capped) { field.status = Status::Ambiguous; field.note = "找到多个代码窗口，未选择其中一个"; }
             else {
                 try {
-                    extract(field, spec, it->second, image, decoder);
+                    extract(field, spec, *selected_hits, image, decoder);
                     field.status = complete ? Status::Located : Status::Candidate;
                     field.note = complete ? "代码定位通过；未进行游戏行为验证" : "命中窗口完整；缺页或取消导致全局唯一性未确认";
                 } catch (const std::exception& error) { field.status = Status::Unsupported; field.value.reset(); field.text.clear(); field.note = error.what(); }
             }
         }
+        if (field.value && field.status == Status::Missing) field.status = Status::Located;
+        if ((!complete || json::text(spec, "max_status") == "candidate" || json::flag(spec, "require_live_acceptance")) && field.status == Status::Located) field.status = Status::Candidate;
         result.fields.push_back(std::move(field));
     }
     if (profile.HasMember("constraints")) for (const auto& constraint : profile["constraints"].GetArray()) {
@@ -395,8 +999,115 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
             field.status = Status::Unsupported; field.value.reset(); field.text.clear(); field.note = "方法各代码段的相对位置不一致";
         }
     }
+    struct CrossCheck { const json::Value* spec; std::string primary; };
+    std::vector<CrossCheck> cross_checks;
+    if (profile.HasMember("corroborations")) for (const auto& check : json::array(profile, "corroborations").GetArray()) cross_checks.push_back({&check, json::text(check, "field")});
+    for (const auto& spec : fields.GetArray()) if (spec.HasMember("corroborate")) {
+        const auto& check = json::get(spec, "corroborate");
+        if (!check.IsObject()) throw std::runtime_error("corroborate must be an object");
+        cross_checks.push_back({&check, json::text(spec, "id")});
+    }
+    auto mutable_field = [&](const std::string& id) -> Field* {
+        const auto found = std::find_if(result.fields.begin(), result.fields.end(), [&](const Field& f) { return f.id == id; });
+        return found == result.fields.end() ? nullptr : &*found;
+    };
+    auto secondaries = [&](const json::Value& check) {
+        std::vector<std::string> ids;
+        for (const auto* key : {"secondary", "secondaries"}) if (check.HasMember(key)) {
+            const auto& value = check[key];
+            if (value.IsString()) ids.emplace_back(value.GetString());
+            else if (value.IsArray()) for (const auto& item : value.GetArray()) {
+                if (!item.IsString()) throw std::runtime_error("Corroboration secondary must be a field id");
+                ids.emplace_back(item.GetString());
+            } else throw std::runtime_error("Invalid corroboration secondary list");
+        }
+        if (ids.empty()) throw std::runtime_error("Corroboration requires a secondary field");
+        return ids;
+    };
+    auto agrees = [&](const Field& primary, const Field& secondary, const json::Value& check) {
+        const auto relation = json::text(check, "relation", "equal");
+        if (relation == "present") return true;
+        if (!primary.value || !secondary.value) return relation == "equal" && !primary.text.empty() && primary.text == secondary.text;
+        if (relation == "equal") return *primary.value == *secondary.value;
+        const auto expected = json::number(check, "expected");
+        if (relation == "delta") return *primary.value >= *secondary.value && *primary.value - *secondary.value == expected;
+        if (relation == "sum") return *primary.value <= UINT64_MAX - *secondary.value && *primary.value + *secondary.value == expected;
+        throw std::runtime_error("Unsupported corroboration relation");
+    };
+    auto conflict = [](Field& field, const std::string& reason) {
+        field.status = Status::Ambiguous; field.value.reset(); field.text.clear();
+        field.corroboration = CorroborationStatus::Conflict; field.note = reason + "; no baseline value was substituted";
+    };
+    // Invalidation propagates until stable so JSON order cannot restore an
+    // earlier agreement after a secondary or its anchor has been rejected.
+    for (size_t pass = 0; pass <= result.fields.size(); ++pass) {
+        bool changed = false;
+        for (const auto& check : cross_checks) {
+            auto* primary = mutable_field(check.primary);
+            if (!primary) throw std::runtime_error("Unknown corroboration primary: " + check.primary);
+            const auto relation = json::text(*check.spec, "relation", "equal");
+            if (relation != "equal" && relation != "delta" && relation != "sum" && relation != "present") throw std::runtime_error("Unsupported corroboration relation");
+            for (const auto& id : secondaries(*check.spec)) {
+                if (id == primary->id) throw std::runtime_error("Corroboration cannot use the primary as its secondary");
+                auto* secondary = mutable_field(id);
+                if (!resolved(*primary)) continue;
+                if (secondary && secondary->status == Status::Ambiguous) {
+                    conflict(*primary, "Secondary anchor is ambiguous: " + id); changed = true;
+                } else if (secondary && resolved(*secondary)) {
+                    if (!agrees(*primary, *secondary, *check.spec)) {
+                        conflict(*primary, "Cross-source relation failed: " + relation + " with " + id);
+                        if (relation == "equal") conflict(*secondary, "Cross-source equality failed with " + primary->id);
+                        changed = true;
+                    }
+                } else if (json::flag(*check.spec, "strict") && primary->status == Status::Located) {
+                    primary->status = Status::Candidate; changed = true;
+                }
+            }
+        }
+        for (const auto& spec : fields.GetArray()) {
+            auto* field = mutable_field(json::text(spec, "id"));
+            if (!field || !resolved(*field)) continue;
+            std::vector<std::string> dependencies;
+            if (spec.HasMember("reference")) dependencies.push_back(json::text(spec, "reference"));
+            if (json::text(spec, "extract") == "difference") { dependencies.push_back(json::text(spec, "left")); dependencies.push_back(json::text(spec, "right")); }
+            for (const auto& id : dependencies) {
+                const auto* parent = result.field(id);
+                if (!parent || !resolved(*parent)) {
+                    if (parent && parent->status == Status::Ambiguous) conflict(*field, "Extraction anchor is ambiguous: " + id);
+                    else { field->status = Status::Unsupported; field->value.reset(); field->text.clear(); field->note = "Extraction anchor was rejected: " + id; }
+                    changed = true; break;
+                }
+                if (parent->status == Status::Candidate && field->status == Status::Located) { field->status = Status::Candidate; changed = true; }
+            }
+        }
+        if (!changed) break;
+    }
+    for (auto& field : result.fields) if (resolved(field)) {
+        field.corroboration = CorroborationStatus::SingleSource;
+        bool checked = false, missing = false;
+        for (const auto& check : cross_checks) if (check.primary == field.id) {
+            checked = true;
+            for (const auto& id : secondaries(*check.spec)) {
+                const auto* secondary = result.field(id);
+                if (!secondary || !resolved(*secondary)) missing = true;
+            }
+        }
+        if (checked) {
+            field.corroboration = missing ? CorroborationStatus::MissingSecondary : CorroborationStatus::VerifiedStatic;
+            if (missing) field.note += "; secondary evidence is missing or unsupported";
+        }
+    }
+    for (auto& field : result.fields) {
+        if ((!complete || stop.stop_requested() || image.cancelled) && field.status == Status::Located) field.status = Status::Candidate;
+        field.tri_state.static_state = field.corroboration == CorroborationStatus::Conflict ? "conflict" :
+            !resolved(field) ? status_key(field.status) : field.corroboration == CorroborationStatus::VerifiedStatic ? "verified_static" : "located_static";
+        // A scan performs byte/instruction extraction. Live acceptance is never
+        // inferred from a rule's label or from another region's evidence.
+        field.tri_state.offline_state = resolved(field) ? (complete && !stop.stop_requested() ? "verified_offline" : "partial_offline") : "not_verified";
+        field.tri_state.live_state = "not_executed";
+    }
     const auto& recipes = json::get(profile, "recipes");
-    if (!recipes.IsArray() || recipes.Size() > 64) throw std::runtime_error("规则解码列表无效");
+    if (!recipes.IsArray() || recipes.Size() > 128) throw std::runtime_error("规则解码列表无效");
     for (const auto& spec : recipes.GetArray()) {
         Recipe recipe;
         recipe.id = json::text(spec, "id"); recipe.name = json::text(spec, "name", recipe.id); recipe.status = Status::Located;
@@ -432,6 +1143,8 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
                 }
             }
         }
+        if ((!complete || stop.stop_requested() || image.cancelled || json::text(spec, "max_status") == "candidate" || json::flag(spec, "require_live_acceptance")) && recipe.status == Status::Located) recipe.status = Status::Candidate;
+        if (json::text(spec, "status") == "unsupported") recipe.status = Status::Unsupported;
         if (recipe.status == Status::Unsupported) recipe.body.clear();
         recipe.note = recipe.body.empty() ? "依赖字段未完整定位，未输出旧公式" : "按本次指令参数展开；静态方法，行为未验证";
         result.recipes.push_back(std::move(recipe));

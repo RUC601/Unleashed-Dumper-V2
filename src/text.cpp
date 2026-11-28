@@ -86,12 +86,59 @@ std::string diagnostic_text(Language language, std::string value) {
         {"JSON 缺少字段：","Missing JSON field: "}, {"JSON 无法解析：","Invalid JSON: "},
         {"这不是 V2 扫描结果；采集报告请作为扫描输入打开","Not a V2 result; open capture reports as scan input"},
         {"采集文件头与报告不匹配","Capture header does not match its report"},
-        {"当前线路的提取方法尚未接入","Extraction for this region is not available yet"}
+        {"当前线路的提取方法尚未接入","Extraction for this region is not available yet"},
+        {"记录偏移超出有效数据","Record offset is outside valid data"},
+        {"代码字符串特征不唯一","Code string anchor is missing or ambiguous"},
+        {"未找到语义骨架匹配","No semantic skeleton match was found"},
+        {"语义骨架提取值不唯一","Semantic skeleton capture is ambiguous"},
+        {"CALL 目标不存在","CALL target was not found"},
+        {"构造函数中未找到 vtable LEA","No vtable LEA was found in the constructor"},
+        {"语义骨架步骤无效","Invalid semantic skeleton steps"},
+        {"交叉来源不一致或缺少次级证据，未回填旧值","Cross-source evidence conflicts or is missing; no previous value was reused"},
+        {"交叉引用名称无效","Invalid corroboration field name"},
+        {"未支持的契约占位字段","Unsupported contract placeholder"},
+        {"数据区唯一字符串引用已定位；行为未验证","Unique data string reference located; behavior not tested"},
+        {"已取消；字符串特征未完成","Cancelled; string anchor search is incomplete"},
+        {"未找到数据字符串特征","Data string anchor was not found"},
+        {"数据字符串特征不唯一","Data string anchor is ambiguous"},
+        {"未找到指向数据字符串的记录引用","No record reference to the data string was found"},
+        {"指向数据字符串的记录引用不唯一","Record reference to the data string is ambiguous"},
+        {"输入不包含可执行节","Input has no executable sections"},
+        {"可执行节没有有效字节","Executable sections contain no valid bytes"},
+        {"代码覆盖不完整；局部命中不等于全局唯一","Code coverage is incomplete; local matches do not prove global uniqueness"},
+        {"当前输入未匹配已支持的方法，未回填任何旧值","No supported methods matched; no previous values were substituted"},
+        {"提取指令种类改变","Extraction instruction mnemonic changed"},
+        {"提取操作数缺失或有歧义","Extraction operand is missing or ambiguous"},
+        {"指令窗口未完整读取","Instruction window was not fully read"},
+        {"指令无法解码","Instruction could not be decoded"},
+        {"相对引用超出当前模块","Relative reference is outside the current module"},
+        {"结构成员偏移为负","Structure member offset is negative"},
+        {"规则的提取指令越界","Extraction instruction is outside the rule window"},
+        {"替换表初始化指令改变","Lookup table initialization instruction changed"},
+        {"替换表不是 4 位排列","Lookup table is not a 4-bit permutation"},
+        {"各替换表初始化值不一致","Lookup table initialization values disagree"}
     };
     for(const auto& [from,to]:translations) {
         size_t at=0;
         while((at=value.find(from,at))!=std::string::npos) { value.replace(at,from.size(),to); at+=to.size(); }
     }
-    return value;
+    // Preserve unrecognized user/profile text losslessly in English exports.
+    // Known diagnostics are translated above; remaining CJK uses Unicode escapes.
+    std::string escaped;
+    static constexpr char digits[] = "0123456789ABCDEF";
+    for (size_t index = 0; index < value.size();) {
+        const auto first = static_cast<unsigned char>(value[index]);
+        if ((first & 0xF0) == 0xE0 && index + 2 < value.size()) {
+            const auto second = static_cast<unsigned char>(value[index + 1]), third = static_cast<unsigned char>(value[index + 2]);
+            const auto code = ((first & 15u) << 12) | ((second & 63u) << 6) | (third & 63u);
+            if ((second & 0xC0) == 0x80 && (third & 0xC0) == 0x80 && code >= 0x4E00 && code <= 0x9FFF) {
+                escaped += "\\u";
+                for (int shift = 12; shift >= 0; shift -= 4) escaped += digits[(code >> shift) & 15u];
+                index += 3; continue;
+            }
+        }
+        escaped += value[index++];
+    }
+    return escaped;
 }
 }

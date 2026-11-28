@@ -44,6 +44,22 @@ void write_new(const fs::path& path, const std::string& text) {
 }
 }
 
+std::string checklist_group(const Field& field) {
+    if (!field.checklist_group.empty()) return field.checklist_group;
+    const auto& id = field.id; const auto& group = field.group;
+    if (id.starts_with("game_resolution_") || group == "screen / resolution") return checklist_groups[0];
+    if (id.starts_with("viewport_") || group == "screen / viewport") return checklist_groups[1];
+    if (id.starts_with("overlay_") || group.find("canvas") != std::string::npos) return checklist_groups[2];
+    if (id.starts_with("skill_") || id.starts_with("fn_skill_") || id.starts_with("ammo_") || id == "input_reload_limit_offset" || id == "input_ability_limit_offset" || group.find("ammo") != std::string::npos || group.find("skill") != std::string::npos) return checklist_groups[10];
+    if (id.starts_with("ray_") || id.starts_with("game_admin_") || id.starts_with("encode_game_admin") || id.starts_with("decode_game_admin") || id == "client_game_rva" || group.find("raycast") != std::string::npos) return checklist_groups[9];
+    if (id.starts_with("camera_") || id.starts_with("view_") || id == "proj_matrix" || group == "camera layout") return checklist_groups[3];
+    if (id.starts_with("input_") || id.starts_with("mouse_scale")) return checklist_groups[4];
+    if (id.starts_with("native_outline_") || id.starts_with("outline_") || group == "native outline setting" || group == "outline alpha") return checklist_groups[7];
+    if (id.starts_with("entity_") || id.starts_with("registry_") || id.starts_with("ent_") || group == "entity layout" || group == "health layout" || group == "registry layout") return checklist_groups[5];
+    if (id == "image_timestamp" || id == "image_size" || group == "artifact identity") return checklist_groups[8];
+    return checklist_groups[6];
+}
+
 std::string result_version(const Result& r) {
     auto version = r.archive_version.empty()
         ? (r.version_source == "PE FileVersion" ? std::string{} : r.version)
@@ -72,14 +88,14 @@ std::string forum_text(const Result& r, bool bbcode) {
             std::vector<const Field*> rows;
             for (const auto& f : r.fields) if (!f.hidden && f.group == group && f.status == state && (f.value || !f.text.empty())) rows.push_back(&f);
             if (rows.empty()) continue;
-            if (state == Status::Candidate && !heading) { out << "\ncandidates (global uniqueness not established)\n"; heading = true; }
+            if (state == Status::Candidate && !heading) { out << "\ncandidates (global uniqueness or live acceptance not established)\n"; heading = true; }
             out << '\n' << group << '\n';
             for (const auto* f : rows) out << "  " << std::left << std::setw(static_cast<int>(width + 2)) << f->name << r.value_text(*f) << '\n';
         }
     }
     for (const auto& recipe : r.recipes) if (available(recipe.status) && !recipe.body.empty()) {
         out << '\n' << recipe.name;
-        if (recipe.status == Status::Candidate) out << " (candidate; code coverage incomplete)";
+        if (recipe.status == Status::Candidate) out << " (candidate; global uniqueness or live acceptance pending)";
         out << '\n';
         std::istringstream lines(recipe.body);
         std::string line;
@@ -100,10 +116,39 @@ std::string engineering_text(const Result& r, Language language) {
         out << t("输入中的版本：","Version from input: ") << r.version << "\n\n";
     out << t("方法：","Method: ") << r.profile << t("。代码覆盖 ",". Code coverage ") << r.code_valid << " / " << r.code_total << t(" 字节。\n\n"," bytes.\n\n");
     out << t("字段值来自本次输入。代码定位没有代替读取或游戏行为验证；下面的文件位置是修改参考。\n\n","Values come from this input. Code extraction does not replace live-read or gameplay validation. Source locations below are update references.\n\n");
-    out << t("## 字段\n\n","## Fields\n\n");
+    out << t("## 9 组清单核对矩阵 + UniCore Raycast + Skill/Ammo/Reload\n\n","## 9-Group Checklist Reconciliation Matrix + UniCore Raycast + Skill/Ammo/Reload\n\n");
+    out << "`VERSION_PROFILE_UPDATE_CHECKLIST.zh-CN.md`\n\n";
+    out << t("分组 | 字段 | 值 / 状态 | 消费者 | 锚点层/来源 | 交叉核对 | 静态 / 离线 / 现场\n---|---|---|---|---|---|---\n","Group | Field | Value / Status | Consumer | Anchor layer/source | Corroboration | Static / Offline / Live\n---|---|---|---|---|---|---\n");
+    const auto cell = [&](std::string value) {
+        value = diagnostic_text(language, std::move(value));
+        std::string escaped; for (const auto c : value) { if (c == '|') escaped += "&#124;"; else if (c == '\n' || c == '\r') escaped += ' '; else escaped += c; } return escaped;
+    };
+    const auto state = [](const std::string& value) { return value.empty() ? "not_recorded" : value; };
+    std::vector<std::string> groups(checklist_groups.begin(), checklist_groups.end());
+    for (const auto& field : r.fields) { const auto group = checklist_group(field); if (std::find(groups.begin(), groups.end(), group) == groups.end()) groups.push_back(group); }
+    for (const auto& group : groups) {
+        if (group == checklist_groups[2]) out << group << " | host window / client area / SwapChain / display | host runtime only; not a PE RVA | host renderer | runtime observation required | none | not_applicable / not_executed / not_executed\n";
+        if (group == checklist_groups[8]) out << group << " | PE timestamp / image size / rules schema / profile / input version | " << hex(r.timestamp) << " / " << hex(r.image_size) << " / unleashed-dumper-rules/2 / " << cell(r.profile) << " / " << cell(r.version) << " | selected input / profile | PE headers / rule catalog | single_source | located_static / recorded_offline / not_executed\n";
+        bool populated = group == checklist_groups[2] || group == checklist_groups[8];
+        for (const auto& f : r.fields) if (checklist_group(f) == group) {
+            std::string source = f.anchor_layer.empty() ? "not_recorded" : f.anchor_layer;
+            std::set<std::string> sites;
+            for (const auto& item : f.evidence) sites.insert(item.rule + "@" + hex(item.rva));
+            for (const auto& site : sites) source += "; " + site;
+            out << cell(group) << " | " << cell(f.name) << " | " << cell(available(f.status) ? r.value_text(f) : "unknown") << " / " << status_key(f.status) << " | " << cell(f.consumer) << " | " << cell(source) << " | " << corroboration_key(f.corroboration) << " | " << cell(state(f.tri_state.static_state)) << " / " << cell(state(f.tri_state.offline_state)) << " / " << cell(state(f.tri_state.live_state)) << '\n';
+            populated = true;
+        }
+        if (!populated) out << cell(group) << " | no connected fields | unsupported | - | not connected | none | not_recorded / not_executed / not_executed\n";
+    }
+    out << "\n";
+    out << t("## 字段详情\n\n","## Field details\n\n");
     for(const auto& f:r.fields) if(!f.hidden || !f.consumer.empty()) {
         out << f.name << " = " << (available(f.status)?r.value_text(f):t("未知","unknown")) << '\n';
         if(!f.consumer.empty()) out << "  UN V2: " << f.consumer << '\n';
+        out << "  " << t("锚点层/来源：","Anchor layer/source: ") << (f.anchor_layer.empty() ? t("未声明","unspecified") : f.anchor_layer) << '\n';
+        out << "  " << t("交叉核对：","Corroboration: ") << corroboration_key(f.corroboration) << '\n';
+        out << "  " << t("清单组：","Checklist group: ") << checklist_group(f) << '\n';
+        out << "  " << t("静态/离线/现场：","Static/Offline/Live: ") << f.tri_state.static_state << " / " << f.tri_state.offline_state << " / " << f.tri_state.live_state << '\n';
         if(f.status!=Status::Located) out << "  " << (language==Language::English?status_key(f.status):status_text(f.status)) << ": " << diagnostic_text(language,f.note) << '\n';
         if(f.previous && f.value && *f.previous!=*f.value) out << t("  变化: ","  Changed: ") << hex(*f.previous) << " -> " << hex(*f.value) << '\n';
         out << '\n';
@@ -127,7 +172,7 @@ std::string engineering_text(const Result& r, Language language) {
     for(const auto& f:r.fields) if(!f.hidden && !available(f.status)) out << "- " << f.name << ": " << diagnostic_text(language,f.note) << '\n';
     for(const auto& note:r.notes) out << "- " << diagnostic_text(language,note) << '\n';
     out << t("- 现场读取、相机运动，以及实体/Health/方向/英雄等所用业务的行为验证。\n","- Live reads, camera motion and entity / Health / rotation / hero behavior validation.\n");
-    return out.str();
+    return diagnostic_text(language, out.str());
 }
 
 std::string reference_header(const Result& r) {
@@ -160,7 +205,8 @@ std::string result_json(const Result& r) {
     w.Key("fields"); w.StartArray();
     for (const auto& f : r.fields) {
         w.StartObject(); string("id", f.id); string("name", f.name); string("group", f.group); string("kind", f.kind); string("consumer", f.consumer);
-        string("note", f.note); string("text", f.text); string("status", status_key(f.status));
+        string("note", f.note); string("text", f.text); string("status", status_key(f.status)); string("anchor_layer", f.anchor_layer); string("checklist_group", f.checklist_group); string("corroboration", corroboration_key(f.corroboration));
+        w.Key("tri_state"); w.StartObject(); string("static", f.tri_state.static_state); string("offline", f.tri_state.offline_state); string("live", f.tri_state.live_state); w.EndObject();
         w.Key("hidden"); w.Bool(f.hidden); w.Key("value"); if (f.value) w.Uint64(*f.value); else w.Null();
         w.Key("previous"); if (f.previous) w.Uint64(*f.previous); else w.Null();
         w.Key("evidence"); w.StartArray();
@@ -190,13 +236,18 @@ Result load_result(const fs::path& path) {
     r.code_valid = json::number(d, "code_valid"); r.code_total = json::number(d, "code_total"); r.cancelled = json::flag(d, "cancelled");
     if (r.code_valid > r.code_total || r.code_total > r.image_size) throw std::runtime_error("结果的代码覆盖范围无效");
     const auto& fields = json::get(d, "fields"), &recipes = json::get(d, "recipes"), &notes = json::get(d, "notes");
-    if (!fields.IsArray() || fields.Size() > 512 || !recipes.IsArray() || recipes.Size() > 64 || !notes.IsArray()) throw std::runtime_error("结果列表格式无效");
+    if (!fields.IsArray() || fields.Size() > 1024 || !recipes.IsArray() || recipes.Size() > 128 || !notes.IsArray()) throw std::runtime_error("结果列表格式无效");
     std::set<std::string> identities;
     for (const auto& v : fields.GetArray()) {
         Field f;
         f.id = json::text(v, "id"); f.name = json::text(v, "name"); f.group = json::text(v, "group"); f.kind = json::text(v, "kind"); f.consumer = json::text(v, "consumer");
         if (!identifier(f.id) || !identifier(f.name) || !identities.insert(f.id).second) throw std::runtime_error("结果字段名称无效或重复");
         f.note = json::text(v, "note"); f.text = json::text(v, "text"); f.hidden = json::flag(v, "hidden"); f.status = parse_status(json::text(v, "status"));
+        f.anchor_layer = json::text(v, "anchor_layer"); f.checklist_group = json::text(v, "checklist_group"); f.corroboration = parse_corroboration(json::text(v, "corroboration", "none"));
+        if (v.HasMember("tri_state")) {
+            const auto& tri = v["tri_state"]; if (!tri.IsObject()) throw std::runtime_error("tri_state must be an object");
+            f.tri_state.static_state = json::text(tri, "static"); f.tri_state.offline_state = json::text(tri, "offline"); f.tri_state.live_state = json::text(tri, "live");
+        }
         const auto& value = json::get(v, "value"), &previous = json::get(v, "previous");
         if (!value.IsNull()) f.value = json::number(value);
         if (!previous.IsNull()) f.previous = json::number(previous);

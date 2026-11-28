@@ -28,6 +28,7 @@ inline uint64_t number(const Value& v) {
     return n;
 }
 inline uint64_t number(const Value& v, const char* key) { return number(get(v, key)); }
+inline uint64_t number(const Value& v, const char* key, uint64_t fallback) { return v.IsObject() && v.HasMember(key) ? number(v[key]) : fallback; }
 inline const Value& array(const Value& v, const char* key) {
     const auto& value = get(v, key);
     if (!value.IsArray()) throw std::runtime_error(std::string("JSON 字段应为数组：") + key);
