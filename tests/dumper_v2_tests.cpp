@@ -383,6 +383,51 @@ void verify_synthetic_4layers(const ud::fs::path& runtime, const ud::fs::path& t
         check(value_of(embedded_res, "callee_ok") == 0x1080 &&
               field_of(embedded_res, "callee_ok").status == ud::Status::Located,
               "layer2_embedded_e8_byte_not_counted_as_caller");
+
+        // Dense no-padding embedded 0xE8 (>8192 bytes from span start with zero 0xCC padding) -> fail-closed (NOT counted!)
+        {
+            auto dense = img;
+            dense.sections[0].size = 0x3000;
+            dense.sections[0].bytes.resize(0x3000, 0x90); // fill tail with 0x90 NOPs (no 0xCC padding)
+            dense.sections[0].valid = {{0, 0x3000}};
+            dense.image_size = 0x6000;
+            // Replace 0xCC padding between 0x100..0x2400 with dense 0x90 so 0x2404 has no 0xCC within 8192 bytes
+            std::fill(dense.sections[0].bytes.begin() + 0x120, dense.sections[0].bytes.begin() + 0x2400, uint8_t{0x90});
+            // Place embedded 0xE8 inside movabs at 0x2400 (0x2404 is >8192 bytes from last 0xCC at 0x11F)
+            dense.sections[0].bytes[0x2400] = 0x48;
+            dense.sections[0].bytes[0x2401] = 0xB8;
+            dense.sections[0].bytes[0x2402] = 0x00;
+            dense.sections[0].bytes[0x2403] = 0x00;
+            dense.sections[0].bytes[0x2404] = 0xE8;
+            write_rel32(dense.sections[0].bytes, 0x2405, 0x3404, 0x1080, 5);
+            dense.sections[0].bytes[0x2409] = 0x00;
+            const auto dense_res = ud::scan(dense, rules_path, runtime, "CN");
+            check(value_of(dense_res, "callee_ok") == 0x1080 &&
+                  field_of(dense_res, "callee_ok").status == ud::Status::Located,
+                  "layer2_dense_no_padding_embedded_e8_rejected");
+        }
+
+        // Failed fallback decode before a candidate 0xE8 (invalid 64-bit opcode 0x06 PUSH ES) -> fail-closed (NOT counted!)
+        {
+            auto bad_dec = img;
+            // At 0x1050 (after 0xCC padding): 0x06 (invalid in x64) followed by E8 disp32 -> 0x1080
+            bad_dec.sections[0].bytes[0x50] = 0x06;
+            bad_dec.sections[0].bytes[0x51] = 0xE8;
+            write_rel32(bad_dec.sections[0].bytes, 0x52, 0x1051, 0x1080, 5);
+            const auto bad_dec_res = ud::scan(bad_dec, rules_path, runtime, "CN");
+            check(value_of(bad_dec_res, "callee_ok") == 0x1080 &&
+                  field_of(bad_dec_res, "callee_ok").status == ud::Status::Located,
+                  "layer2_failed_fallback_decode_rejected");
+        }
+
+        // Cancellation during caller scan -> cancelled result with 0 located fields
+        {
+            std::stop_source stop;
+            stop.request_stop();
+            const auto cancelled = ud::scan(img, rules_path, runtime, "CN", stop.get_token());
+            check(cancelled.cancelled && cancelled.located_count() == 0,
+                  "layer2_cancelled_caller_scan_not_located");
+        }
     }
 
     // 3. Layer 1/2 safety caps (string_code_ref >128 anchors, caller_extract >512 callers)

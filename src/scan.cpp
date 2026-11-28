@@ -396,6 +396,7 @@ std::optional<uint64_t> pdata_function_start(const Image& image, uint64_t rva) {
     return std::nullopt;
 }
 bool valid_call_boundary(const Image& image, Decoder& decoder, const Section& section, Span span, uint64_t rva, std::stop_token stop) {
+    if (stop.stop_requested()) return false;
     cs_detail detail{};
     try {
         const auto ins = decoder.one(image, rva, 5, detail);
@@ -403,7 +404,8 @@ bool valid_call_boundary(const Image& image, Decoder& decoder, const Section& se
     } catch (const std::exception&) { return false; }
     auto check_from = [&](uint64_t start) -> int {
         uint64_t cursor = start;
-        while (cursor < rva && !stop.stop_requested()) {
+        while (cursor < rva) {
+            if (stop.stop_requested()) return 0;
             cs_detail step_detail{};
             cs_insn ins{};
             try { ins = decoder.one(image, cursor, static_cast<size_t>(rva + 15 - cursor), step_detail); }
@@ -412,25 +414,29 @@ bool valid_call_boundary(const Image& image, Decoder& decoder, const Section& se
             if (cursor + ins.size > rva) return -1;
             cursor += ins.size;
         }
-        return cursor == rva ? 1 : 0;
+        return !stop.stop_requested() && cursor == rva ? 1 : 0;
     };
     if (const auto fn_start = pdata_function_start(image, rva); fn_start && *fn_start <= rva && rva - *fn_start <= 65536) {
         const int verdict = check_from(*fn_start);
-        if (verdict != 0) return verdict > 0;
+        if (verdict != 0) return verdict == 1;
     }
+    constexpr size_t kMaxSyncBack = 8192;
     const size_t offset = static_cast<size_t>(rva - section.rva);
     const size_t span_begin = span.offset;
-    size_t sync = offset > span_begin + 64 ? offset - 64 : span_begin;
+    size_t sync = offset > span_begin + kMaxSyncBack ? offset - kMaxSyncBack : span_begin;
     if (sync > span_begin) {
         bool found_pad = false;
         for (size_t pos = offset; pos > sync + 1; --pos) {
             if (section.bytes[pos - 1] == 0xCC && section.bytes[pos - 2] == 0xCC) { sync = pos; found_pad = true; break; }
         }
-        if (!found_pad) return true;
+        if (!found_pad) return false;
+    } else {
+        for (size_t pos = offset; pos > span_begin + 1; --pos) {
+            if (section.bytes[pos - 1] == 0xCC && section.bytes[pos - 2] == 0xCC) { sync = pos; break; }
+        }
     }
     while (sync < offset && section.bytes[sync] == 0xCC) ++sync;
-    const int verdict = check_from(uint64_t(section.rva) + sync);
-    return verdict != -1;
+    return check_from(uint64_t(section.rva) + sync) == 1;
 }
 const CallerHits& direct_callers(const Image& image, Decoder& decoder, uint64_t target, CallerCache& cache, std::stop_token stop) {
     const auto found = cache.find(target);
