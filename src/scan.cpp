@@ -420,20 +420,28 @@ bool valid_call_boundary(const Image& image, Decoder& decoder, const Section& se
         const int verdict = check_from(*fn_start);
         if (verdict != 0) return verdict == 1;
     }
-    constexpr size_t kMaxSyncBack = 8192;
+    // Without .pdata, synchronize only from the span start (when nearby) or from
+    // >=10 consecutive 0xCC bytes (impossible inside any single x64 instruction
+    // payload, so at least one 0xCC must execute as 1-byte int3 and resync).
+    constexpr size_t kMaxSyncBack = 32768;
+    constexpr size_t kMinPadRun = 10;
     const size_t offset = static_cast<size_t>(rva - section.rva);
     const size_t span_begin = span.offset;
-    size_t sync = offset > span_begin + kMaxSyncBack ? offset - kMaxSyncBack : span_begin;
-    if (sync > span_begin) {
+    size_t sync = span_begin;
+    if (offset > span_begin + kMaxSyncBack) {
+        const size_t limit = offset - kMaxSyncBack;
         bool found_pad = false;
-        for (size_t pos = offset; pos > sync + 1; --pos) {
-            if (section.bytes[pos - 1] == 0xCC && section.bytes[pos - 2] == 0xCC) { sync = pos; found_pad = true; break; }
+        size_t run = 0;
+        for (size_t pos = offset; pos > limit; --pos) {
+            if (section.bytes[pos - 1] == 0xCC) {
+                if (++run >= kMinPadRun) {
+                    sync = pos - 1 + run;
+                    found_pad = true;
+                    break;
+                }
+            } else run = 0;
         }
         if (!found_pad) return false;
-    } else {
-        for (size_t pos = offset; pos > span_begin + 1; --pos) {
-            if (section.bytes[pos - 1] == 0xCC && section.bytes[pos - 2] == 0xCC) { sync = pos; break; }
-        }
     }
     while (sync < offset && section.bytes[sync] == 0xCC) ++sync;
     return check_from(uint64_t(section.rva) + sync) == 1;

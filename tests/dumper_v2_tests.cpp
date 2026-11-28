@@ -384,23 +384,38 @@ void verify_synthetic_4layers(const ud::fs::path& runtime, const ud::fs::path& t
               field_of(embedded_res, "callee_ok").status == ud::Status::Located,
               "layer2_embedded_e8_byte_not_counted_as_caller");
 
-        // Dense no-padding embedded 0xE8 (>8192 bytes from span start with zero 0xCC padding) -> fail-closed (NOT counted!)
+        // Embedded CC CC followed by E8 inside one 10-byte movabs (48 B8 00 CC CC E8 rel32 00) -> must NOT fake a sync point!
+        {
+            auto cc_imm = img;
+            cc_imm.sections[0].bytes[0x50] = 0x48;
+            cc_imm.sections[0].bytes[0x51] = 0xB8;
+            cc_imm.sections[0].bytes[0x52] = 0x00;
+            cc_imm.sections[0].bytes[0x53] = 0xCC;
+            cc_imm.sections[0].bytes[0x54] = 0xCC;
+            cc_imm.sections[0].bytes[0x55] = 0xE8;
+            write_rel32(cc_imm.sections[0].bytes, 0x56, 0x1055, 0x1080, 5);
+            cc_imm.sections[0].bytes[0x5A] = 0xC3;
+            const auto cc_imm_res = ud::scan(cc_imm, rules_path, runtime, "CN");
+            check(value_of(cc_imm_res, "callee_ok") == 0x1080 &&
+                  field_of(cc_imm_res, "callee_ok").status == ud::Status::Located,
+                  "layer2_cc_cc_inside_immediate_not_false_boundary");
+        }
+
+        // Dense no-padding embedded 0xE8 (>32768 bytes from span start with zero 0xCC padding) -> fail-closed (NOT counted!)
         {
             auto dense = img;
-            dense.sections[0].size = 0x3000;
-            dense.sections[0].bytes.resize(0x3000, 0x90); // fill tail with 0x90 NOPs (no 0xCC padding)
-            dense.sections[0].valid = {{0, 0x3000}};
-            dense.image_size = 0x6000;
-            // Replace 0xCC padding between 0x100..0x2400 with dense 0x90 so 0x2404 has no 0xCC within 8192 bytes
-            std::fill(dense.sections[0].bytes.begin() + 0x120, dense.sections[0].bytes.begin() + 0x2400, uint8_t{0x90});
-            // Place embedded 0xE8 inside movabs at 0x2400 (0x2404 is >8192 bytes from last 0xCC at 0x11F)
-            dense.sections[0].bytes[0x2400] = 0x48;
-            dense.sections[0].bytes[0x2401] = 0xB8;
-            dense.sections[0].bytes[0x2402] = 0x00;
-            dense.sections[0].bytes[0x2403] = 0x00;
-            dense.sections[0].bytes[0x2404] = 0xE8;
-            write_rel32(dense.sections[0].bytes, 0x2405, 0x3404, 0x1080, 5);
-            dense.sections[0].bytes[0x2409] = 0x00;
+            dense.sections[0].size = 0xA000;
+            dense.sections[0].bytes.resize(0xA000, 0x90);
+            dense.sections[0].valid = {{0, 0xA000}};
+            dense.image_size = 0xD000;
+            std::fill(dense.sections[0].bytes.begin() + 0x120, dense.sections[0].bytes.begin() + 0x8400, uint8_t{0x90});
+            dense.sections[0].bytes[0x8400] = 0x48;
+            dense.sections[0].bytes[0x8401] = 0xB8;
+            dense.sections[0].bytes[0x8402] = 0x00;
+            dense.sections[0].bytes[0x8403] = 0x00;
+            dense.sections[0].bytes[0x8404] = 0xE8;
+            write_rel32(dense.sections[0].bytes, 0x8405, 0x9404, 0x1080, 5);
+            dense.sections[0].bytes[0x8409] = 0x00;
             const auto dense_res = ud::scan(dense, rules_path, runtime, "CN");
             check(value_of(dense_res, "callee_ok") == 0x1080 &&
                   field_of(dense_res, "callee_ok").status == ud::Status::Located,
