@@ -116,6 +116,17 @@ DataStringReferenceHits find_data_string_references(const Image& image, const st
     return hits;
 }
 
+bool data_sections_complete(const Image& image) {
+    bool found = false;
+    for (const auto& section : image.sections) if (!(section.flags & IMAGE_SCN_MEM_EXECUTE)) {
+        const size_t expected = image.source_kind == "pe-file" ? section.bytes.size() : size_t(section.size);
+        if (!expected) continue;
+        found = true;
+        if (section.valid_bytes() != expected) return false;
+    }
+    return found;
+}
+
 bool extract_data_string_reference(Field& field, const json::Value& spec, const Image& image, std::stop_token stop) {
     const auto text = json::text(spec, "string");
     const auto hits = find_data_string_references(image, text, stop);
@@ -160,8 +171,9 @@ bool extract_data_string_reference(Field& field, const json::Value& spec, const 
         }
     }
     field.value = value;
-    field.status = Status::Located;
-    field.note = "数据区唯一字符串引用已定位；行为未验证";
+    const bool full_data = data_sections_complete(image) && !stop.stop_requested() && !image.cancelled;
+    field.status = full_data ? Status::Located : Status::Candidate;
+    field.note = full_data ? "数据区唯一字符串引用已定位；行为未验证" : "数据区局部字符串引用已命中；非执行节覆盖不完整，全局唯一性未确认";
     field.evidence.push_back({
         address,
         "data qword -> " + text,
@@ -474,15 +486,17 @@ bool extract_call_target(Field& field, const json::Value& spec, const Image& ima
     std::vector<Instruction> calls;
     for (const auto& instruction : decode_range(image, decoder, start, std::min<size_t>(size, image.image_size - start), stop)) {
         if (spec.HasMember("offset") && instruction.code.address != start) break;
-        if (operand_capture(image, instruction, "call_target", spec) && instruction_matches(image, instruction, decoder, spec)) calls.push_back(instruction);
+        const bool is_direct_branch = (instruction.code.bytes[0] == 0xE8 || instruction.code.bytes[0] == 0xE9) && instruction.code.size == 5;
+        if (is_direct_branch && instruction_matches(image, instruction, decoder, spec)) calls.push_back(instruction);
     }
     if (calls.empty()) { field.note = "No direct CALL/JMP matched"; return false; }
     size_t index{};
     if (spec.HasMember("call_index")) index = bounded(spec, "call_index", 0);
     else if (calls.size() != 1) { field.status = Status::Ambiguous; field.note = "Multiple CALL/JMP targets; specify call_index or offset"; return false; }
     if (index >= calls.size()) { field.note = "call_index is outside the matched calls"; return false; }
-    const auto target = *operand_capture(image, calls[index], "call_target", spec);
-    if (!is_executable_code(image, target, 1)) { field.status = Status::Unsupported; field.note = "CALL/JMP target is outside executable code"; return false; }
+    const auto captured = operand_capture(image, calls[index], "call_target", spec);
+    if (!captured || !is_executable_code(image, *captured, 1)) { field.status = Status::Unsupported; field.note = "CALL/JMP target is outside executable code"; return false; }
+    const auto target = *captured;
     const auto& callers = direct_callers(image, decoder, target, cache, stop);
     const std::string count_label = std::to_string(callers.sites.size()) + (callers.capped ? "+" : "");
     field.evidence.push_back(evidence(calls[index].code, "call_target; direct_callers=" + count_label));
@@ -1194,13 +1208,22 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
             if (missing) field.note += "; secondary evidence is missing or unsupported";
         }
     }
+    for (const auto& spec : fields.GetArray()) if (spec.HasMember("semantic_note")) {
+        auto* field = mutable_field(json::text(spec, "id"));
+        if (!field || !resolved(*field)) continue;
+        if (field->corroboration == CorroborationStatus::MissingSecondary || field->corroboration == CorroborationStatus::Conflict) continue;
+        const auto semantic = json::text(spec, "semantic_note");
+        if (!semantic.empty()) field->note = field->note.empty() ? semantic : (field->note + "; " + semantic);
+    }
+    const bool data_complete = data_sections_complete(image);
     for (auto& field : result.fields) {
         if ((!complete || stop.stop_requested() || image.cancelled) && field.status == Status::Located) field.status = Status::Candidate;
         field.tri_state.static_state = field.corroboration == CorroborationStatus::Conflict ? "conflict" :
             !resolved(field) ? status_key(field.status) : field.corroboration == CorroborationStatus::VerifiedStatic ? "verified_static" : "located_static";
         // A scan performs byte/instruction extraction. Live acceptance is never
         // inferred from a rule's label or from another region's evidence.
-        field.tri_state.offline_state = resolved(field) ? (complete && !stop.stop_requested() ? "verified_offline" : "partial_offline") : "not_verified";
+        const bool backing_complete = field.anchor_layer == "layer1:data_string_ref" ? data_complete : complete;
+        field.tri_state.offline_state = resolved(field) ? (backing_complete && !stop.stop_requested() && !image.cancelled ? "verified_offline" : "partial_offline") : "not_verified";
         field.tri_state.live_state = "not_executed";
     }
     const auto& recipes = json::get(profile, "recipes");

@@ -32,6 +32,7 @@ struct Image {
     uint32_t timestamp{}, image_size{}, header_size{}, pid{};
     uint64_t image_base{}, preferred_base{};
     bool cancelled{};
+    Bytes header_bytes;
     std::vector<Section> sections;
     std::vector<std::string> notes;
     static Image load(const fs::path& path, std::stop_token stop = {}, const Progress& progress = {});
@@ -40,6 +41,14 @@ struct Image {
     bool code_complete() const;
     void read_version();
 };
+struct PeDumpSummary {
+    fs::path pe_path, coverage_path;
+    std::string sha256;
+    uint64_t total_bytes{}, valid_bytes{}, missing_bytes{};
+    uint64_t code_valid{}, code_total{};
+    bool code_complete{};
+};
+PeDumpSummary save_pe_dump(const Image& image, const fs::path& output_dir, const std::string& base_name = {});
 
 enum class Status { Located, Candidate, Ambiguous, Missing, Unsupported };
 std::string status_text(Status status);

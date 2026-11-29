@@ -113,6 +113,9 @@ void verify_server_profile(const std::string& region, const ud::Result& r, const
     } else {
         check(r.code_valid == r.code_total && r.code_total > 0, region + "_code_complete");
         check(r.located_count() >= 50, region + "_located_count_populated");
+        check(field_of(r, "game_resolution_width_rva").status == ud::Status::Located &&
+              field_of(r, "game_resolution_height_rva").status == ud::Status::Located,
+              region + "_game_resolution_data_string_ref_located");
     }
 
     // UniCore raycast 7 groups
@@ -136,15 +139,23 @@ void verify_server_profile(const std::string& region, const ud::Result& r, const
     check(value_of(r, "ray_scene_sub60_vtable_rva") == (is_cn ? 0x359E1D0ULL : is_world ? 0x2FBE260ULL : 0x3588260ULL), region + "_ray_scene_sub60_vtable_rva");
 
     if (is_cn) {
-        check(value_of(r, "ray_aux_callback_rva") == 0xFDCBF0ULL, "CN_ray_aux_callback_rva");
+        check(value_of(r, "ray_aux_callback_rva") == 0xFDCBF0ULL &&
+              field_of(r, "ray_aux_callback_rva").status == ud::Status::Located &&
+              field_of(r, "ray_aux_callback_rva").corroboration == ud::CorroborationStatus::VerifiedStatic, "CN_ray_aux_callback_rva");
     } else {
-        check(field_of(r, "ray_aux_callback_rva").status == ud::Status::Unsupported &&
-              !field_of(r, "ray_aux_callback_rva").value.has_value(), region + "_ray_aux_callback_unsupported");
+        const uint64_t expected_cb = is_world ? 0xCEE600ULL : 0xFC6EE0ULL;
+        const auto& cb = field_of(r, "ray_aux_callback_rva");
+        check(cb.status == ud::Status::Candidate && cb.value == expected_cb &&
+              cb.corroboration == ud::CorroborationStatus::VerifiedStatic, region + "_ray_aux_callback_static_candidate");
+        check(hpp.find(" " + cb.name + " =") == std::string::npos, region + "_ray_aux_callback_not_in_header");
     }
+    check(hpp.find("rayAuxCallbackBodyGuard") == std::string::npos, region + "_ray_aux_callback_body_guard_not_in_header");
 
     check(value_of(r, "ray_mask") == 0x0690000000000017ULL &&
           value_of(r, "ray_world_mask") == 0x0690000000000017ULL &&
           value_of(r, "ray_object_fallback_mask") == 0x0690000000000002ULL, region + "_ray_masks");
+    check(field_of(r, "ray_mask").note.find("preset hash key") != std::string::npos &&
+          field_of(r, "ray_barrier_mask").note.find("preset hash key") != std::string::npos, region + "_ray_mask_preset_hash_note");
     check(field_of(r, "ray_barrier_mask").status == ud::Status::Unsupported &&
           !field_of(r, "ray_barrier_mask").value.has_value(), region + "_ray_barrier_mask_unsupported");
 
@@ -168,9 +179,12 @@ void verify_server_profile(const std::string& region, const ud::Result& r, const
               rs_recipe.body.find("inverse relation") == std::string::npos, "WORLD_decode_ray_scene_sub60_expanded");
     }
 
-    // GOSU Skill / Ammo / Reload: all 13 verified static candidates strictly Candidate & absent from offsets.generated.hpp
+    // GOSU / 2026-11-29 Skill / Ammo / Reload: all verified static candidates strictly Candidate & absent from offsets.generated.hpp
     check(value_of(r, "fn_skill_struct_rva") == (is_cn ? 0x27522A0ULL : is_world ? 0x21828D0ULL : 0x2740A00ULL), region + "_fn_skill_struct_rva");
     check(value_of(r, "skill_struct_check_rva") == (is_cn ? 0x2747950ULL : is_world ? 0x2177F80ULL : 0x27360B0ULL), region + "_skill_struct_check_rva");
+    check(value_of(r, "skill_value_selector_rva") == (is_cn ? 0x2756210ULL : is_world ? 0x2186840ULL : 0x2744970ULL), region + "_skill_value_selector_rva");
+    check(value_of(r, "skill_value_eval_helper_rva") == (is_cn ? 0x2756500ULL : is_world ? 0x2186B30ULL : 0x2744C60ULL), region + "_skill_value_eval_helper_rva");
+    check(value_of(r, "skill_float_table_lookup_rva") == (is_cn ? 0xC2C530ULL : is_world ? 0xA60BF0ULL : 0xC21F10ULL), region + "_skill_float_table_lookup_rva");
     for (const auto& [id, expected] : std::initializer_list<std::pair<const char*, uint64_t>>{
              {"skill_container_default_offset", 0x4A0},
              {"skill_container_indexed_offset", 0xC8},
@@ -181,6 +195,11 @@ void verify_server_profile(const std::string& region, const ud::Result& r, const
              {"skill_entry_stride", 0x10},
              {"skill_entry_active_offset", 0x48},
              {"skill_entry_payload_offset", 0x50},
+             {"skill_entry_cached_value_offset", 0x60},
+             {"skill_float_table_offset", 0x1928},
+             {"skill_float_table_entries_offset", 0x10},
+             {"skill_float_table_count_offset", 0x18},
+             {"skill_float_table_stride_shift", 7},
              {"input_action_state_offset", 0x121C},
              {"input_action_aux_offset", is_world ? 0x1220ULL : 0xE40ULL},
          }) {
@@ -188,13 +207,30 @@ void verify_server_profile(const std::string& region, const ud::Result& r, const
         check(fld.status == ud::Status::Candidate && fld.value == expected, region + "_" + id);
         check(hpp.find(" " + fld.name + " =") == std::string::npos, region + "_" + id + "_not_in_header");
     }
-    check(field_of(r, "fn_skill_struct_rva").status == ud::Status::Candidate &&
-          field_of(r, "skill_struct_check_rva").status == ud::Status::Candidate, region + "_skill_fns_candidate");
-    check(hpp.find(" " + field_of(r, "fn_skill_struct_rva").name + " =") == std::string::npos &&
-          hpp.find(" " + field_of(r, "skill_struct_check_rva").name + " =") == std::string::npos, region + "_skill_fns_not_in_header");
+    check(field_of(r, "skill_entry_active_offset").corroboration == ud::CorroborationStatus::VerifiedStatic &&
+          field_of(r, "skill_entry_payload_offset").corroboration == ud::CorroborationStatus::VerifiedStatic &&
+          field_of(r, "skill_entry_cached_value_offset").corroboration == ud::CorroborationStatus::VerifiedStatic &&
+          field_of(r, "skill_float_table_offset").corroboration == ud::CorroborationStatus::VerifiedStatic &&
+          field_of(r, "skill_float_table_lookup_rva").corroboration == ud::CorroborationStatus::VerifiedStatic,
+          region + "_ammo_addendum_corroborated");
+    check(sk_recipe.body.find("0x60") != std::string::npos &&
+          sk_recipe.body.find("0x1928") != std::string::npos &&
+          sk_recipe.body.find("(0xD, 0x35)") != std::string::npos, region + "_read_skill_container_addendum_expanded");
+    for (const auto* fn_id : {"fn_skill_struct_rva", "skill_struct_check_rva", "skill_value_selector_rva", "skill_value_eval_helper_rva", "skill_float_table_lookup_rva"}) {
+        const auto& fld = field_of(r, fn_id);
+        check(fld.status == ud::Status::Candidate, region + "_" + fn_id + "_candidate");
+        check(hpp.find(" " + fld.name + " =") == std::string::npos, region + "_" + fn_id + "_not_in_header");
+    }
+    // Universal invariant: NO field in "skill / ammo / reload" (including hidden helpers) may ever be Located or exported to header.
+    for (const auto& fld : r.fields) {
+        if (fld.group == "skill / ammo / reload") {
+            check(fld.status != ud::Status::Located && hpp.find(" " + fld.name + " =") == std::string::npos,
+                  region + "_skill_group_never_exported_" + fld.id);
+        }
+    }
 
     // Legacy GOSU fields strictly Unsupported
-    for (const auto* id : {"skill_float_table_offset", "input_reload_limit_offset", "input_ability_limit_offset", "ammo_skill_pair_id"}) {
+    for (const auto* id : {"input_reload_limit_offset", "input_ability_limit_offset", "ammo_skill_pair_id"}) {
         const auto& fld = field_of(r, id);
         check(fld.status == ud::Status::Unsupported && !fld.value.has_value(), region + "_" + id + "_unsupported");
     }
@@ -367,6 +403,34 @@ void verify_synthetic_4layers(const ud::fs::path& runtime, const ud::fs::path& t
         check(!field_of(non_exec_res, "callee_ok").value.has_value() &&
               field_of(non_exec_res, "callee_ok").status != ud::Status::Located,
               "layer2_non_executable_call_target_rejected");
+
+        // Two-CALL ordinal preservation: CALL #0 invalid (.rdata) + CALL #1 valid (.text) -> call_index:0 MUST reject (not shift CALL #1)!
+        {
+            const auto rules_2call = temp_dir / "layer2-two-call-ordinal.json";
+            std::ofstream(rules_2call) << R"({
+              "schema": "unleashed-dumper-rules/2",
+              "profiles": [{
+                "region": "CN",
+                "name": "two-call ordinal",
+                "patterns": [{"id": "two_calls", "pattern": "48 83 EC 28 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 83 C4 28 C3"}],
+                "fields": [
+                  {"id": "wrap", "name": "Wrap", "group": "layer2", "rule": "two_calls", "extract": "match"},
+                  {"id": "first_call", "name": "FirstCall", "group": "layer2", "reference": "wrap", "extract": "call_target", "call_index": 0, "window_size": 24},
+                  {"id": "second_call", "name": "SecondCall", "group": "layer2", "reference": "wrap", "extract": "call_target", "call_index": 1, "window_size": 24}
+                ],
+                "recipes": []
+              }]
+            })";
+            ud::Image two_img = img;
+            const uint8_t seq[]{0x48, 0x83, 0xEC, 0x28, 0xE8, 0,0,0,0, 0xE8, 0,0,0,0, 0x48, 0x83, 0xC4, 0x28, 0xC3};
+            std::memcpy(two_img.sections[0].bytes.data() + 0x140, seq, sizeof(seq));
+            write_rel32(two_img.sections[0].bytes, 0x145, 0x1144, 0x2000, 5); // CALL #0 -> .rdata (invalid!)
+            write_rel32(two_img.sections[0].bytes, 0x14A, 0x1149, 0x1080, 5); // CALL #1 -> .text (valid)
+            const auto two_res = ud::scan(two_img, rules_2call, runtime, "CN");
+            check(field_of(two_res, "first_call").status == ud::Status::Unsupported && !field_of(two_res, "first_call").value.has_value(),
+                  "layer2_call_index0_invalid_does_not_shift_to_call1");
+            check(value_of(two_res, "second_call") == 0x1080, "layer2_call_index1_remains_valid");
+        }
 
         // Embedded 0xE8 inside movabs rax, imm64 whose trailing 4 bytes point to 0x1080 -> must NOT be counted as a 3rd caller!
         auto embedded_e8 = img;
@@ -608,6 +672,23 @@ void verify_synthetic_4layers(const ud::fs::path& runtime, const ud::fs::path& t
         check(field_of(res, "dup_ptr").status == ud::Status::Ambiguous && !field_of(res, "dup_ptr").value.has_value(), "layer1_dsr_dup_ptr_ambiguous");
         check(field_of(res, "oob_off").status == ud::Status::Unsupported && !field_of(res, "oob_off").value.has_value(), "layer1_dsr_oob_offset_unsupported");
         check(field_of(res, "underflow_off").status == ud::Status::Unsupported && !field_of(res, "underflow_off").value.has_value(), "layer1_dsr_underflow_offset_unsupported");
+
+        // Gapped .rdata hiding the second pointer of UniqueKeyTwoPtrs -> MUST downgrade to Candidate AND partial_offline (never Located / verified_offline)!
+        auto gapped_rdata = img;
+        gapped_rdata.sections[1].valid = {{0, 0x88}, {0x90, 0x200 - 0x90}}; // omit 0x88..0x90 where 2nd ptr lives
+        const auto gap_res = ud::scan(gapped_rdata, rules_path, runtime, "CN");
+        check(field_of(gap_res, "dup_ptr").status == ud::Status::Candidate &&
+              field_of(gap_res, "dup_ptr").tri_state.offline_state == "partial_offline" &&
+              value_of(gap_res, "dup_ptr") == 0x2080,
+              "layer1_dsr_gapped_data_downgrades_to_candidate_and_partial_offline");
+
+        // Cancelled image skips extraction cleanly and propagates cancelled=true
+        auto cancelled_img = img;
+        cancelled_img.cancelled = true;
+        const auto canc_res = ud::scan(cancelled_img, rules_path, runtime, "CN");
+        check(field_of(canc_res, "dup_ptr").status == ud::Status::Missing &&
+              field_of(canc_res, "dup_ptr").tri_state.offline_state == "not_verified" &&
+              canc_res.cancelled, "cancelled_image_flag_propagates");
     }
 }
 } // namespace
@@ -989,6 +1070,134 @@ int wmain(int argc, wchar_t** argv) {
             check(value_of(legacy_loaded, "entity_root") == 1234 &&
                   field_of(legacy_loaded, "entity_root").corroboration == ud::CorroborationStatus::None,
                   "legacy_v2_result_json_backward_compatible");
+        }
+
+        // 13. Native IDA-ready PE Dump export (complete round-trip + gapped coverage manifest + invalid header guard)
+        {
+            ud::Image gapped = cn_img;
+            // Carve a 4096-byte gap inside .text and poison its raw bytes to prove save_pe_dump only copies valid spans.
+            auto& text_sec = gapped.sections.front();
+            check(text_sec.name == ".text" && text_sec.size > 0x4000, "pe_dump_cn_text_ready");
+            std::fill(text_sec.bytes.begin() + 0x1000, text_sec.bytes.begin() + 0x2000, uint8_t{0xAA});
+            text_sec.valid = {{0, 0x1000}, {0x2000, text_sec.size - 0x2000}};
+
+            const auto dump_dir = parent / "pe-dump-test";
+            const auto summary = ud::save_pe_dump(gapped, dump_dir, "CN_Gapped");
+            check(ud::fs::exists(summary.pe_path) && ud::fs::exists(summary.coverage_path), "pe_dump_files_written");
+            check(!summary.code_complete && summary.code_total - summary.code_valid == 0x1000, "pe_dump_tracks_exact_code_gap");
+
+            const auto reloaded = ud::Image::load(summary.pe_path);
+            check(reloaded.timestamp == cn_img.timestamp && reloaded.image_size == cn_img.image_size, "pe_dump_reloads_valid_x64_pe");
+            check(reloaded.sections.front().raw_offset == reloaded.sections.front().rva, "pe_dump_memory_layout_raw_equals_va");
+            // Verify poisoned gap bytes were NOT written (zeros in gap) while valid prefix/suffix match byte-for-byte.
+            // Companion coverage.json is automatically honored by Image::load, so reloaded.code_complete() MUST be false!
+            check(!reloaded.code_complete() && reloaded.sections.front().valid_bytes() == text_sec.size - 0x1000,
+                  "pe_dump_reload_honors_coverage_json_gaps");
+            check(reloaded.at(text_sec.rva + 0x1000, 16).empty(), "pe_dump_reload_gap_not_valid");
+            // Also verify raw file on disk has zeros at the gap offset (no poisoned 0xAA bytes).
+            const auto raw_disk = ud::read_file(summary.pe_path);
+            const size_t raw_gap_off = size_t(text_sec.rva) + 0x1000;
+            check(raw_gap_off + 16 <= raw_disk.size() &&
+                  std::all_of(raw_disk.begin() + raw_gap_off, raw_disk.begin() + raw_gap_off + 16, [](uint8_t b) { return b == 0; }),
+                  "pe_dump_unreadable_gap_zeroed_not_poisoned");
+            const auto valid_bytes = reloaded.at(text_sec.rva + 0x2000, 64);
+            const auto orig_bytes = cn_img.at(text_sec.rva + 0x2000, 64);
+            check(valid_bytes.size() == 64 && std::equal(valid_bytes.begin(), valid_bytes.end(), orig_bytes.begin()),
+                  "pe_dump_valid_code_matches_original");
+
+            // Section::valid_bytes() must merge overlapping spans without double-counting.
+            ud::Section overlap_sec;
+            overlap_sec.size = 0x2000;
+            overlap_sec.valid = {{0, 0x1000}, {0x800, 0x1000}, {0x400, 0x400}};
+            check(overlap_sec.valid_bytes() == 0x1800, "section_valid_bytes_merges_overlaps");
+
+            const auto cov_bytes = ud::read_file(summary.coverage_path);
+            const std::string cov_text(cov_bytes.begin(), cov_bytes.end());
+            check(cov_text.find("unleashed-dumper-pe-coverage/1") != std::string::npos &&
+                  cov_text.find("\"missing_code_bytes\": 4096") != std::string::npos,
+                  "pe_dump_coverage_json_honest");
+
+            // Empty header_bytes must be rejected cleanly.
+            ud::Image bad_img = gapped;
+            bad_img.header_bytes.clear();
+            bool rejected = false;
+            try { auto unused = ud::save_pe_dump(bad_img, dump_dir, "Bad"); (void)unused; } catch (const std::exception&) { rejected = true; }
+            check(rejected, "pe_dump_missing_header_rejected");
+
+            // Companion coverage.json with mismatched SHA-256 or corrupted JSON must fail closed (never silently promote gaps).
+            {
+                const auto sha_dir = dump_dir / "sha-mismatch";
+                const auto sum2 = ud::save_pe_dump(gapped, sha_dir, "CN_ShaCheck");
+                auto cov_str = ud::read_file(sum2.coverage_path);
+                std::string tampered(cov_str.begin(), cov_str.end());
+                const auto pos = tampered.find(sum2.sha256);
+                check(pos != std::string::npos, "pe_dump_coverage_contains_sha256");
+                tampered[pos] = tampered[pos] == '0' ? '1' : '0';
+                {
+                    std::ofstream out(sum2.coverage_path, std::ios::binary | std::ios::trunc);
+                    out.write(tampered.data(), static_cast<std::streamsize>(tampered.size()));
+                }
+                bool sha_rejected = false;
+                try { auto unused = ud::Image::load(sum2.pe_path); (void)unused; } catch (const std::exception&) { sha_rejected = true; }
+                check(sha_rejected, "pe_dump_reload_rejects_coverage_sha256_mismatch");
+
+                {
+                    std::ofstream out(sum2.coverage_path, std::ios::binary | std::ios::trunc);
+                    out << "{truncated json";
+                }
+                bool corrupt_rejected = false;
+                try { auto unused = ud::Image::load(sum2.pe_path); (void)unused; } catch (const std::exception&) { corrupt_rejected = true; }
+                check(corrupt_rejected, "pe_dump_reload_rejects_corrupted_coverage_json");
+            }
+
+            // Cancelled image with complete .text must never locate fields or claim verified_offline.
+            {
+                auto cancelled_pe = cn_img;
+                cancelled_pe.cancelled = true;
+                const auto cancelled_res = ud::scan(cancelled_pe, rules, runtime, "CN");
+                check(cancelled_res.cancelled && cancelled_res.located_count() == 0 &&
+                      field_of(cancelled_res, "entity_root").tri_state.offline_state != "verified_offline",
+                      "cancelled_image_never_verified_offline");
+            }
+
+            // English diagnostic translations for newly added diagnostics must emit zero raw \u escapes.
+            for (const auto* msg : {
+                     "数据区局部字符串引用已命中；非执行节覆盖不完整，全局唯一性未确认",
+                     "采集期间目标模块变化，本次结果未合并；重新连接后扫描",
+                     "DMA Scatter 读取 .text",
+                     "PE 镜像已导出：Overwatch.exe（含缺页，详见 coverage.json）",
+                     "伴随覆盖清单与 PE 文件不匹配，已拒绝加载以防忽略缺页：test.coverage.json"
+                 }) {
+                const auto en = ud::diagnostic_text(ud::Language::English, msg);
+                check(en.find("\\u") == std::string::npos && !has_cjk(en), std::string("english_diag_clean_") + en.substr(0, 24));
+            }
+
+            // Audit Track 1 negative mutations:
+            // (a) Corrupting FnSkillValueSelect [rbx+0x60] -> [rdx+0x60] must reject skill_entry_cached_value_offset.
+            {
+                auto bad_reg = cn_img;
+                size_t off{};
+                auto& bytes = section_bytes(bad_reg, 0x2756270, 4, off);
+                check(bytes[off] == 0x48 && bytes[off + 1] == 0x8D && bytes[off + 2] == 0x43 && bytes[off + 3] == 0x60, "cn_skill_value_60_bytes");
+                bytes[off + 2] = 0x42; // [rbx+0x60] -> [rdx+0x60]
+                const auto res_reg = ud::scan(bad_reg, rules, runtime, "CN");
+                check(!field_of(res_reg, "skill_entry_cached_value_offset").value.has_value(),
+                      "skill_value_selector_wrong_base_reg_rejected");
+            }
+            // (b) Corrupting CN ray_aux_callback leaf immediate FEFF -> FEFE must drop corroboration & omit verified semantic_note!
+            {
+                auto bad_cb = cn_img;
+                size_t off{};
+                auto& bytes = section_bytes(bad_cb, 0xFDCBF0, 10, off);
+                check(bytes[off] == 0xB8 && bytes[off + 1] == 0xFF && bytes[off + 2] == 0xFE, "cn_aux_cb_bytes");
+                bytes[off + 1] = 0xFE; // 0xFEFF -> 0xFEFE
+                const auto res_cb = ud::scan(bad_cb, rules, runtime, "CN");
+                const auto& cb_fld = field_of(res_cb, "ray_aux_callback_rva");
+                check(cb_fld.status == ud::Status::Candidate &&
+                      cb_fld.corroboration == ud::CorroborationStatus::MissingSecondary &&
+                      cb_fld.note.find("Exact leaf callback") == std::string::npos,
+                      "ray_aux_callback_corrupt_body_omits_verified_note");
+            }
         }
 
         std::cout << "PASS " << passed.size() << " checks\n";

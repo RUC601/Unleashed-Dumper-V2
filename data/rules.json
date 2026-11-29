@@ -351,6 +351,30 @@
           "id": "r02_ray_output_sequence",
           "label": "RayCastOut ordered initialization sequence",
           "pattern": "0F 11 47 10 0F 28 0D ?? ?? ?? ?? 0F 11 0F 48 89 47 28 C7 47 30 00 00 80 3F 48 C7 47 34 FF FF FF FF 48 89 77 40 C7 47 3C 01 00 00 00 40 88 77 48 48 89 77 20 49 89 BE 20 02 00 00 41 89 B6 28 02 00 00 4C 89 B5 E8 00 00 00 89 B5 F0 00 00 00 E8"
+        },
+        {
+          "id": "r02_skill_value_selector",
+          "label": "Skill value selector (+0x48 -> +0x60/+0x50)",
+          "pattern": "40 53 48 83 EC 20 48 8B D9 84 D2 74 5D 83 79 48 00 74 57 48 8B 81 90 00 00 00",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
+        },
+        {
+          "id": "r02_skill_float_table_caller",
+          "label": "SkillComponent +0x1928 linear float table caller",
+          "pattern": "48 8B 8B 28 19 00 00 4C 8B C7 8B D0 E8 ?? ?? ?? ?? 48 8B 07 48 8B CF FF 50 30",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
+        },
+        {
+          "id": "r02_skill_float_table_thunk",
+          "label": "SkillComponent +0x1928 linear float table thunk",
+          "pattern": "48 8B 89 28 19 00 00 48 85 C9 0F 85 ?? ?? ?? ?? C3",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
+        },
+        {
+          "id": "r02_skill_float_table_lookup",
+          "label": "Skill linear float table lookup (+0x10/+0x18 stride 0x80)",
+          "pattern": "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 63 41 18 48 8D 59 10 45 33 C9",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
         }
       ],
       "fields": [
@@ -3172,7 +3196,23 @@
           "extract": "rip",
           "rule": "r02_aux",
           "offset": 0,
-          "mnemonic": "lea"
+          "mnemonic": "lea",
+          "semantic_note": "Exact leaf callback (mov eax, 0xFEFF; and word [rcx+2], ax; ret) verified; historical CN live acceptance 2026-11-25."
+        },
+        {
+          "id": "ray_aux_callback_body_guard",
+          "name": "rayAuxCallbackBodyGuard",
+          "group": "unicore raycast",
+          "checklist_group": "UniCore Raycast",
+          "kind": "imm",
+          "extract": "referenced",
+          "reference": "ray_aux_callback_rva",
+          "pattern": "B8 FF FE 00 00 66 21 41 02 C3",
+          "offset": 0,
+          "operand": "imm",
+          "mnemonic": "mov",
+          "hidden": true,
+          "max_status": "candidate"
         },
         {
           "id": "ray_mask",
@@ -3184,7 +3224,8 @@
           "extract": "imm",
           "rule": "r02_ray_mask",
           "offset": 0,
-          "mnemonic": "movabs"
+          "mnemonic": "movabs",
+          "semantic_note": "UN-R01 confirmed setup+0x58 is a 64-bit preset hash key (not a bitmask); do not bitwise-OR low bits."
         },
         {
           "id": "ray_world_mask",
@@ -3196,7 +3237,8 @@
           "extract": "imm",
           "rule": "r02_ray_world_mask",
           "offset": 0,
-          "mnemonic": "movabs"
+          "mnemonic": "movabs",
+          "semantic_note": "UN-R01 preset hash key (not a bitmask); legacy 0x0690000000000015 / 0x0690000000000051 have zero hits in 155284."
         },
         {
           "id": "ray_object_fallback_mask",
@@ -3220,7 +3262,7 @@
           "consumer": "RuntimeOffsetProfile::rayBarrierMask",
           "extract": "",
           "status": "unsupported",
-          "note": "No verified current-build barrier mask; reserved for UN-R01 and live acceptance."
+          "note": "setup+0x58 is a 64-bit preset hash key (not a bitmask); no verified current-build barrier preset (remains 0 / unsupported)."
         },
         {
           "id": "fn_skill_struct_rva",
@@ -3464,7 +3506,9 @@
           "consumer": "SkillActiveSibling_RVA",
           "extract": "match",
           "rule": "r02_skill_entry_active_offset",
-          "hidden": true
+          "hidden": true,
+          "max_status": "candidate",
+          "require_live_acceptance": true
         },
         {
           "id": "skill_payload_sibling_rva",
@@ -3475,7 +3519,9 @@
           "consumer": "SkillPayloadSibling_RVA",
           "extract": "match",
           "rule": "r02_skill_entry_payload_offset",
-          "hidden": true
+          "hidden": true,
+          "max_status": "candidate",
+          "require_live_acceptance": true
         },
         {
           "id": "skill_entry_active_offset",
@@ -3515,6 +3561,147 @@
           "window_size": "0xC0"
         },
         {
+          "id": "skill_value_selector_rva",
+          "name": "FnSkillValueSelect_RVA",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "consumer": "RuntimeOffsetProfile::FnSkillValueSelect_RVA",
+          "extract": "match",
+          "rule": "r02_skill_value_selector",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Selects node+0x60 when evaluate=true and dword[node+0x48]!=0, else node+0x50; passive DMA reads cached slots only without lazy evaluation."
+        },
+        {
+          "id": "skill_value_eval_helper_rva",
+          "name": "FnSkillValueEvalHelper_RVA",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "consumer": "RuntimeOffsetProfile::FnSkillValueEvalHelper_RVA",
+          "extract": "call_target",
+          "reference": "skill_value_selector_rva",
+          "call_index": 0,
+          "window_size": 116,
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Native lazy-evaluation cache updater invoked by FnSkillValueSelect when dirty flags are set."
+        },
+        {
+          "id": "skill_entry_cached_value_offset",
+          "name": "SkillEntryCachedValue_Offset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "consumer": "RuntimeOffsetProfile::SkillEntryCachedValue_Offset",
+          "extract": "semantic_skeleton",
+          "reference": "skill_value_selector_rva",
+          "window_size": 128,
+          "steps": [
+            {
+              "mnemonic": "cmp",
+              "mem_disp": "0x48",
+              "non_stack_mem": true,
+              "register": "rcx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x60",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "max_gap": 32,
+              "register": "rbx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x50",
+              "non_stack_mem": true,
+              "max_gap": 12,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 1,
+          "capture": "mem",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "16-byte typed slot (+0xC==2 int32, +0xC==3 float32); active when dword[node+0x48]!=0. Not interchangeable with +0x50."
+        },
+        {
+          "id": "skill_value_selector_active_guard",
+          "name": "SkillValueSelectorActiveGuard",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "extract": "semantic_skeleton",
+          "reference": "skill_value_selector_rva",
+          "window_size": 128,
+          "steps": [
+            {
+              "mnemonic": "cmp",
+              "mem_disp": "0x48",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "register": "rcx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x60",
+              "non_stack_mem": true,
+              "max_gap": 32,
+              "register": "rbx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x50",
+              "non_stack_mem": true,
+              "max_gap": 12,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 0,
+          "capture": "mem",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_value_selector_base_guard",
+          "name": "SkillValueSelectorBaseGuard",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "extract": "semantic_skeleton",
+          "reference": "skill_value_selector_rva",
+          "window_size": 128,
+          "steps": [
+            {
+              "mnemonic": "cmp",
+              "mem_disp": "0x48",
+              "non_stack_mem": true,
+              "register": "rcx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x60",
+              "non_stack_mem": true,
+              "max_gap": 32,
+              "register": "rbx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x50",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "max_gap": 12,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 2,
+          "capture": "mem",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
           "id": "input_action_state_offset",
           "name": "InputActionState_Offset",
           "group": "skill / ammo / reload",
@@ -3545,11 +3732,171 @@
           "name": "SkillFloatTable_Offset",
           "group": "skill / ammo / reload",
           "checklist_group": "Skill / Ammo / Reload",
-          "kind": "contract",
+          "kind": "member",
           "consumer": "RuntimeOffsetProfile::SkillFloatTable_Offset",
-          "extract": "",
-          "status": "unsupported",
-          "note": "Legacy GOSU +0x1240 / 0x4A is unsupported."
+          "extract": "mem",
+          "rule": "r02_skill_float_table_caller",
+          "offset": 0,
+          "mnemonic": "mov",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Linear float table root on SkillComponent (+0x1928 replaces invalid legacy +0x1240); CN Sojourn live confirmed ID 0x4A is consumed ammo ratio (0=full, 1=empty)."
+        },
+        {
+          "id": "skill_float_table_thunk_offset",
+          "name": "SkillFloatTableThunkOffset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "extract": "mem",
+          "rule": "r02_skill_float_table_thunk",
+          "offset": 0,
+          "mnemonic": "mov",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_float_table_caller_rva",
+          "name": "SkillFloatTableCallerRva",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "extract": "match",
+          "rule": "r02_skill_float_table_caller",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_float_table_lookup_rva",
+          "name": "FnSkillFloatTableLookup_RVA",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "consumer": "RuntimeOffsetProfile::FnSkillFloatTableLookup_RVA",
+          "extract": "call_target",
+          "reference": "skill_float_table_caller_rva",
+          "call_index": 0,
+          "window_size": 32,
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Linear float table lookup/insert function (+0x10 entries, +0x18 count, 0x80 entry stride)."
+        },
+        {
+          "id": "skill_float_table_lookup_direct_rva",
+          "name": "SkillFloatTableLookupDirectRva",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "extract": "match",
+          "rule": "r02_skill_float_table_lookup",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_float_table_entries_offset",
+          "name": "SkillFloatTableEntries_Offset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "consumer": "RuntimeOffsetProfile::SkillFloatTableEntries_Offset",
+          "extract": "semantic_skeleton",
+          "reference": "skill_float_table_lookup_rva",
+          "window_size": 160,
+          "steps": [
+            {
+              "mnemonic": "movsxd",
+              "mem_disp": "0x18",
+              "non_stack_mem": true
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x10",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "max_gap": 6
+            },
+            {
+              "mnemonic": "shl",
+              "imm_value": 7,
+              "max_gap": 40,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 1,
+          "capture": "mem",
+          "max_status": "candidate",
+          "require_live_acceptance": true
+        },
+        {
+          "id": "skill_float_table_count_offset",
+          "name": "SkillFloatTableCount_Offset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "consumer": "RuntimeOffsetProfile::SkillFloatTableCount_Offset",
+          "extract": "semantic_skeleton",
+          "reference": "skill_float_table_lookup_rva",
+          "window_size": 160,
+          "steps": [
+            {
+              "mnemonic": "movsxd",
+              "mem_disp": "0x18",
+              "non_stack_mem": true,
+              "capture": "mem"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x10",
+              "non_stack_mem": true,
+              "max_gap": 6
+            },
+            {
+              "mnemonic": "shl",
+              "imm_value": 7,
+              "max_gap": 40,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 0,
+          "capture": "mem",
+          "max_status": "candidate",
+          "require_live_acceptance": true
+        },
+        {
+          "id": "skill_float_table_stride_shift",
+          "name": "SkillFloatTableStride_Shift",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "imm",
+          "consumer": "RuntimeOffsetProfile::SkillFloatTableStride_Shift",
+          "extract": "semantic_skeleton",
+          "reference": "skill_float_table_lookup_rva",
+          "window_size": 160,
+          "steps": [
+            {
+              "mnemonic": "movsxd",
+              "mem_disp": "0x18",
+              "non_stack_mem": true
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x10",
+              "non_stack_mem": true,
+              "max_gap": 6
+            },
+            {
+              "mnemonic": "shl",
+              "imm_value": 7,
+              "capture": "imm",
+              "max_gap": 40,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 2,
+          "capture": "imm",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "1 << 7 = 0x80 bytes per linear float table entry (ID at +0x00, float value at +0x30)."
         },
         {
           "id": "input_reload_limit_offset",
@@ -3582,7 +3929,7 @@
           "consumer": "RuntimeOffsetProfile::AmmoSkillPair_ID",
           "extract": "",
           "status": "unsupported",
-          "note": "Legacy GOSU pair (0x9, 0x35) is unsupported."
+          "note": "No universal hero-independent pair; CN Sojourn live probe observed (0xD, 0x35) rather than legacy GOSU (0x9, 0x35)."
         }
       ],
       "constraints": [
@@ -3921,11 +4268,15 @@
         {
           "id": "read_skill_container",
           "name": "CN155284::ReadSkillContainer",
-          "body": "owner = read64(skill_component + 8)\ncontainer = owner + ${skill_container_default_offset} when family == 0\nindexed = read64(owner + ${skill_container_indexed_offset})\nbucket = indexed + (((id & ${skill_bucket_mask}) + 1) << ${skill_bucket_shift})\nentry = find_unique(bucket, ${skill_entry_stride}, id)\nactive = read_u32(entry + ${skill_entry_active_offset})\npayload_address = entry + ${skill_entry_payload_offset}\n// +0xC8 is recovered; legacy +0xB8 is not substituted.",
+          "body": "owner = read64(skill_component + 8)\ncontainer = owner + ${skill_container_default_offset} when family == 0\nindexed = read64(owner + ${skill_container_indexed_offset})\nbucket = indexed + (((id & ${skill_bucket_mask}) + 1) << ${skill_bucket_shift})\nentry = find_unique(bucket, ${skill_entry_stride}, id)\nmode48 = read_u32(entry + ${skill_entry_active_offset})\nslot = entry + (mode48 != 0 ? ${skill_entry_cached_value_offset} : ${skill_entry_payload_offset})\ntype_tag = read_u32(slot + 0xC)  // 2 = int32, 3 = float32 (unknown tag -> unknown)\n// +0xC8 replaces legacy +0xB8; hero index is hero-specific (CN Sojourn live: (0xD, 0x35)).\n// Linear float table root: SkillComponent + ${skill_float_table_offset} (entries +${skill_float_table_entries_offset}, count +${skill_float_table_count_offset}, stride 1<<${skill_float_table_stride_shift} = 0x80; ID 0x4A = consumed ratio).",
           "max_status": "candidate",
           "requires": [
             "fn_skill_struct_rva",
-            "skill_struct_check_rva"
+            "skill_struct_check_rva",
+            "skill_value_selector_rva",
+            "skill_entry_cached_value_offset",
+            "skill_float_table_offset",
+            "skill_float_table_lookup_rva"
           ]
         }
       ],
@@ -3978,6 +4329,42 @@
         {
           "field": "ray_mask",
           "secondary": "ray_world_mask",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "ray_aux_callback_rva",
+          "secondary": "ray_aux_callback_body_guard",
+          "relation": "present",
+          "strict": true
+        },
+        {
+          "field": "skill_entry_active_offset",
+          "secondary": "skill_value_selector_active_guard",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "skill_entry_payload_offset",
+          "secondary": "skill_value_selector_base_guard",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "skill_entry_cached_value_offset",
+          "secondary": "skill_value_selector_active_guard",
+          "relation": "present",
+          "strict": true
+        },
+        {
+          "field": "skill_float_table_offset",
+          "secondary": "skill_float_table_thunk_offset",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "skill_float_table_lookup_rva",
+          "secondary": "skill_float_table_lookup_direct_rva",
           "relation": "equal",
           "strict": true
         }
@@ -4277,6 +4664,36 @@
           "id": "r02_ray_output_sequence",
           "label": "RayCastOut ordered initialization sequence",
           "pattern": "0F 11 47 10 0F 28 0D ?? ?? ?? ?? 0F 11 0F 48 89 47 28 C7 47 30 00 00 80 3F 48 C7 47 34 FF FF FF FF 48 89 77 40 C7 47 3C 01 00 00 00 40 88 77 48 48 89 77 20 49 89 BE 20 02 00 00 41 89 B6 28 02 00 00 4C 89 B5 E8 00 00 00 89 B5 F0 00 00 00 E8"
+        },
+        {
+          "id": "r02_aux",
+          "label": "r02_aux",
+          "pattern": "48 8D 05 ?? ?? ?? ?? 49 0F 45 C7 48 8B 8D B0 00 00 00 45 8B FC 49 89 85 A0 01 00 00",
+          "source": "155284 PE instruction bytes (UN-R01 Track B)"
+        },
+        {
+          "id": "r02_skill_value_selector",
+          "label": "Skill value selector (+0x48 -> +0x60/+0x50)",
+          "pattern": "40 53 48 83 EC 20 48 8B D9 84 D2 74 5D 83 79 48 00 74 57 48 8B 81 90 00 00 00",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
+        },
+        {
+          "id": "r02_skill_float_table_caller",
+          "label": "SkillComponent +0x1928 linear float table caller",
+          "pattern": "48 8B 8B 28 19 00 00 4C 8B C7 8B D0 E8 ?? ?? ?? ?? 48 8B 07 48 8B CF FF 50 30",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
+        },
+        {
+          "id": "r02_skill_float_table_thunk",
+          "label": "SkillComponent +0x1928 linear float table thunk",
+          "pattern": "48 8B 89 28 19 00 00 48 85 C9 0F 85 ?? ?? ?? ?? C3",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
+        },
+        {
+          "id": "r02_skill_float_table_lookup",
+          "label": "Skill linear float table lookup (+0x10/+0x18 stride 0x80)",
+          "pattern": "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 63 41 18 48 8D 59 10 45 33 C9",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
         }
       ],
       "fields": [
@@ -6574,11 +6991,30 @@
           "name": "rayAuxCallbackRva",
           "group": "unicore raycast",
           "checklist_group": "UniCore Raycast",
-          "kind": "contract",
+          "kind": "rva",
           "consumer": "RuntimeOffsetProfile::rayAuxCallbackRva",
-          "extract": "",
-          "status": "unsupported",
-          "note": "NEXON +0x1A0 callback is unproven; CN is never inherited."
+          "extract": "rip",
+          "rule": "r02_aux",
+          "offset": 0,
+          "mnemonic": "lea",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "UN-R01 static candidate (exact mov eax, 0xFEFF; and word [rcx+2], ax; ret body); active NEXON profile remains 0 until live acceptance."
+        },
+        {
+          "id": "ray_aux_callback_body_guard",
+          "name": "rayAuxCallbackBodyGuard",
+          "group": "unicore raycast",
+          "checklist_group": "UniCore Raycast",
+          "kind": "imm",
+          "extract": "referenced",
+          "reference": "ray_aux_callback_rva",
+          "pattern": "B8 FF FE 00 00 66 21 41 02 C3",
+          "offset": 0,
+          "operand": "imm",
+          "mnemonic": "mov",
+          "hidden": true,
+          "max_status": "candidate"
         },
         {
           "id": "ray_mask",
@@ -6590,7 +7026,8 @@
           "extract": "imm",
           "rule": "r02_ray_mask",
           "offset": 0,
-          "mnemonic": "movabs"
+          "mnemonic": "movabs",
+          "semantic_note": "UN-R01 confirmed setup+0x58 is a 64-bit preset hash key (not a bitmask); do not bitwise-OR low bits."
         },
         {
           "id": "ray_world_mask",
@@ -6602,7 +7039,8 @@
           "extract": "imm",
           "rule": "r02_ray_world_mask",
           "offset": 0,
-          "mnemonic": "movabs"
+          "mnemonic": "movabs",
+          "semantic_note": "UN-R01 preset hash key (not a bitmask); legacy 0x0690000000000015 / 0x0690000000000051 have zero hits in 155284."
         },
         {
           "id": "ray_object_fallback_mask",
@@ -6626,7 +7064,7 @@
           "consumer": "RuntimeOffsetProfile::rayBarrierMask",
           "extract": "",
           "status": "unsupported",
-          "note": "No verified current-build barrier mask; reserved for UN-R01 and live acceptance."
+          "note": "setup+0x58 is a 64-bit preset hash key (not a bitmask); no verified current-build barrier preset (remains 0 / unsupported)."
         },
         {
           "id": "fn_skill_struct_rva",
@@ -6870,7 +7308,9 @@
           "consumer": "SkillActiveSibling_RVA",
           "extract": "match",
           "rule": "r02_skill_entry_active_offset",
-          "hidden": true
+          "hidden": true,
+          "max_status": "candidate",
+          "require_live_acceptance": true
         },
         {
           "id": "skill_payload_sibling_rva",
@@ -6881,7 +7321,9 @@
           "consumer": "SkillPayloadSibling_RVA",
           "extract": "match",
           "rule": "r02_skill_entry_payload_offset",
-          "hidden": true
+          "hidden": true,
+          "max_status": "candidate",
+          "require_live_acceptance": true
         },
         {
           "id": "skill_entry_active_offset",
@@ -6921,6 +7363,147 @@
           "window_size": "0xC0"
         },
         {
+          "id": "skill_value_selector_rva",
+          "name": "FnSkillValueSelect_RVA",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "consumer": "RuntimeOffsetProfile::FnSkillValueSelect_RVA",
+          "extract": "match",
+          "rule": "r02_skill_value_selector",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Selects node+0x60 when evaluate=true and dword[node+0x48]!=0, else node+0x50; passive DMA reads cached slots only without lazy evaluation."
+        },
+        {
+          "id": "skill_value_eval_helper_rva",
+          "name": "FnSkillValueEvalHelper_RVA",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "consumer": "RuntimeOffsetProfile::FnSkillValueEvalHelper_RVA",
+          "extract": "call_target",
+          "reference": "skill_value_selector_rva",
+          "call_index": 0,
+          "window_size": 116,
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Native lazy-evaluation cache updater invoked by FnSkillValueSelect when dirty flags are set."
+        },
+        {
+          "id": "skill_entry_cached_value_offset",
+          "name": "SkillEntryCachedValue_Offset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "consumer": "RuntimeOffsetProfile::SkillEntryCachedValue_Offset",
+          "extract": "semantic_skeleton",
+          "reference": "skill_value_selector_rva",
+          "window_size": 128,
+          "steps": [
+            {
+              "mnemonic": "cmp",
+              "mem_disp": "0x48",
+              "non_stack_mem": true,
+              "register": "rcx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x60",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "max_gap": 32,
+              "register": "rbx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x50",
+              "non_stack_mem": true,
+              "max_gap": 12,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 1,
+          "capture": "mem",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "16-byte typed slot (+0xC==2 int32, +0xC==3 float32); active when dword[node+0x48]!=0. Not interchangeable with +0x50."
+        },
+        {
+          "id": "skill_value_selector_active_guard",
+          "name": "SkillValueSelectorActiveGuard",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "extract": "semantic_skeleton",
+          "reference": "skill_value_selector_rva",
+          "window_size": 128,
+          "steps": [
+            {
+              "mnemonic": "cmp",
+              "mem_disp": "0x48",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "register": "rcx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x60",
+              "non_stack_mem": true,
+              "max_gap": 32,
+              "register": "rbx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x50",
+              "non_stack_mem": true,
+              "max_gap": 12,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 0,
+          "capture": "mem",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_value_selector_base_guard",
+          "name": "SkillValueSelectorBaseGuard",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "extract": "semantic_skeleton",
+          "reference": "skill_value_selector_rva",
+          "window_size": 128,
+          "steps": [
+            {
+              "mnemonic": "cmp",
+              "mem_disp": "0x48",
+              "non_stack_mem": true,
+              "register": "rcx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x60",
+              "non_stack_mem": true,
+              "max_gap": 32,
+              "register": "rbx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x50",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "max_gap": 12,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 2,
+          "capture": "mem",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
           "id": "input_action_state_offset",
           "name": "InputActionState_Offset",
           "group": "skill / ammo / reload",
@@ -6951,11 +7534,171 @@
           "name": "SkillFloatTable_Offset",
           "group": "skill / ammo / reload",
           "checklist_group": "Skill / Ammo / Reload",
-          "kind": "contract",
+          "kind": "member",
           "consumer": "RuntimeOffsetProfile::SkillFloatTable_Offset",
-          "extract": "",
-          "status": "unsupported",
-          "note": "Legacy GOSU +0x1240 / 0x4A is unsupported."
+          "extract": "mem",
+          "rule": "r02_skill_float_table_caller",
+          "offset": 0,
+          "mnemonic": "mov",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Linear float table root on SkillComponent (+0x1928 replaces invalid legacy +0x1240); CN Sojourn live confirmed ID 0x4A is consumed ammo ratio (0=full, 1=empty)."
+        },
+        {
+          "id": "skill_float_table_thunk_offset",
+          "name": "SkillFloatTableThunkOffset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "extract": "mem",
+          "rule": "r02_skill_float_table_thunk",
+          "offset": 0,
+          "mnemonic": "mov",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_float_table_caller_rva",
+          "name": "SkillFloatTableCallerRva",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "extract": "match",
+          "rule": "r02_skill_float_table_caller",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_float_table_lookup_rva",
+          "name": "FnSkillFloatTableLookup_RVA",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "consumer": "RuntimeOffsetProfile::FnSkillFloatTableLookup_RVA",
+          "extract": "call_target",
+          "reference": "skill_float_table_caller_rva",
+          "call_index": 0,
+          "window_size": 32,
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Linear float table lookup/insert function (+0x10 entries, +0x18 count, 0x80 entry stride)."
+        },
+        {
+          "id": "skill_float_table_lookup_direct_rva",
+          "name": "SkillFloatTableLookupDirectRva",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "extract": "match",
+          "rule": "r02_skill_float_table_lookup",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_float_table_entries_offset",
+          "name": "SkillFloatTableEntries_Offset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "consumer": "RuntimeOffsetProfile::SkillFloatTableEntries_Offset",
+          "extract": "semantic_skeleton",
+          "reference": "skill_float_table_lookup_rva",
+          "window_size": 160,
+          "steps": [
+            {
+              "mnemonic": "movsxd",
+              "mem_disp": "0x18",
+              "non_stack_mem": true
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x10",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "max_gap": 6
+            },
+            {
+              "mnemonic": "shl",
+              "imm_value": 7,
+              "max_gap": 40,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 1,
+          "capture": "mem",
+          "max_status": "candidate",
+          "require_live_acceptance": true
+        },
+        {
+          "id": "skill_float_table_count_offset",
+          "name": "SkillFloatTableCount_Offset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "consumer": "RuntimeOffsetProfile::SkillFloatTableCount_Offset",
+          "extract": "semantic_skeleton",
+          "reference": "skill_float_table_lookup_rva",
+          "window_size": 160,
+          "steps": [
+            {
+              "mnemonic": "movsxd",
+              "mem_disp": "0x18",
+              "non_stack_mem": true,
+              "capture": "mem"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x10",
+              "non_stack_mem": true,
+              "max_gap": 6
+            },
+            {
+              "mnemonic": "shl",
+              "imm_value": 7,
+              "max_gap": 40,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 0,
+          "capture": "mem",
+          "max_status": "candidate",
+          "require_live_acceptance": true
+        },
+        {
+          "id": "skill_float_table_stride_shift",
+          "name": "SkillFloatTableStride_Shift",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "imm",
+          "consumer": "RuntimeOffsetProfile::SkillFloatTableStride_Shift",
+          "extract": "semantic_skeleton",
+          "reference": "skill_float_table_lookup_rva",
+          "window_size": 160,
+          "steps": [
+            {
+              "mnemonic": "movsxd",
+              "mem_disp": "0x18",
+              "non_stack_mem": true
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x10",
+              "non_stack_mem": true,
+              "max_gap": 6
+            },
+            {
+              "mnemonic": "shl",
+              "imm_value": 7,
+              "capture": "imm",
+              "max_gap": 40,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 2,
+          "capture": "imm",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "1 << 7 = 0x80 bytes per linear float table entry (ID at +0x00, float value at +0x30)."
         },
         {
           "id": "input_reload_limit_offset",
@@ -6988,7 +7731,7 @@
           "consumer": "RuntimeOffsetProfile::AmmoSkillPair_ID",
           "extract": "",
           "status": "unsupported",
-          "note": "Legacy GOSU pair (0x9, 0x35) is unsupported."
+          "note": "No universal hero-independent pair; CN Sojourn live probe observed (0xD, 0x35) rather than legacy GOSU (0x9, 0x35)."
         }
       ],
       "constraints": [],
@@ -7256,11 +7999,15 @@
         {
           "id": "read_skill_container",
           "name": "NEXON155284::ReadSkillContainer",
-          "body": "owner = read64(skill_component + 8)\ncontainer = owner + ${skill_container_default_offset} when family == 0\nindexed = read64(owner + ${skill_container_indexed_offset})\nbucket = indexed + (((id & ${skill_bucket_mask}) + 1) << ${skill_bucket_shift})\nentry = find_unique(bucket, ${skill_entry_stride}, id)\nactive = read_u32(entry + ${skill_entry_active_offset})\npayload_address = entry + ${skill_entry_payload_offset}\n// +0xC8 is recovered; legacy +0xB8 is not substituted.",
+          "body": "owner = read64(skill_component + 8)\ncontainer = owner + ${skill_container_default_offset} when family == 0\nindexed = read64(owner + ${skill_container_indexed_offset})\nbucket = indexed + (((id & ${skill_bucket_mask}) + 1) << ${skill_bucket_shift})\nentry = find_unique(bucket, ${skill_entry_stride}, id)\nmode48 = read_u32(entry + ${skill_entry_active_offset})\nslot = entry + (mode48 != 0 ? ${skill_entry_cached_value_offset} : ${skill_entry_payload_offset})\ntype_tag = read_u32(slot + 0xC)  // 2 = int32, 3 = float32 (unknown tag -> unknown)\n// +0xC8 replaces legacy +0xB8; hero index is hero-specific (CN Sojourn live: (0xD, 0x35)).\n// Linear float table root: SkillComponent + ${skill_float_table_offset} (entries +${skill_float_table_entries_offset}, count +${skill_float_table_count_offset}, stride 1<<${skill_float_table_stride_shift} = 0x80; ID 0x4A = consumed ratio).",
           "max_status": "candidate",
           "requires": [
             "fn_skill_struct_rva",
-            "skill_struct_check_rva"
+            "skill_struct_check_rva",
+            "skill_value_selector_rva",
+            "skill_entry_cached_value_offset",
+            "skill_float_table_offset",
+            "skill_float_table_lookup_rva"
           ]
         }
       ],
@@ -7312,6 +8059,42 @@
         {
           "field": "ray_mask",
           "secondary": "ray_world_mask",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "ray_aux_callback_rva",
+          "secondary": "ray_aux_callback_body_guard",
+          "relation": "present",
+          "strict": true
+        },
+        {
+          "field": "skill_entry_active_offset",
+          "secondary": "skill_value_selector_active_guard",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "skill_entry_payload_offset",
+          "secondary": "skill_value_selector_base_guard",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "skill_entry_cached_value_offset",
+          "secondary": "skill_value_selector_active_guard",
+          "relation": "present",
+          "strict": true
+        },
+        {
+          "field": "skill_float_table_offset",
+          "secondary": "skill_float_table_thunk_offset",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "skill_float_table_lookup_rva",
+          "secondary": "skill_float_table_lookup_direct_rva",
           "relation": "equal",
           "strict": true
         }
@@ -7588,6 +8371,36 @@
           "id": "r02_scene_encode",
           "label": "World scene encoder",
           "pattern": "40 53 48 83 EC 20 48 C1 CA ?? 48 B8 ?? ?? ?? ?? ?? ?? ?? ?? 48 33 D0 48 8B D9 48 B8 ?? ?? ?? ?? ?? ?? ?? ?? 48 8D 4C 24 30 48 2B D0 48 81 F2 ?? ?? ?? ?? 48 C1 CA ?? 48 89 54 24 30 E8"
+        },
+        {
+          "id": "r02_aux",
+          "label": "r02_aux",
+          "pattern": "48 8D 05 ?? ?? ?? ?? 48 0F 45 C1 4C 8B 65 80 45 8B F5 49 89 87 A0 01 00 00",
+          "source": "155284 PE instruction bytes (UN-R01 Track B)"
+        },
+        {
+          "id": "r02_skill_value_selector",
+          "label": "Skill value selector (+0x48 -> +0x60/+0x50)",
+          "pattern": "40 53 48 83 EC 20 48 8B D9 84 D2 74 5D 83 79 48 00 74 57 48 8B 81 90 00 00 00",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
+        },
+        {
+          "id": "r02_skill_float_table_caller",
+          "label": "SkillComponent +0x1928 linear float table caller",
+          "pattern": "48 8B 8B 28 19 00 00 4C 8B C7 8B D0 E8 ?? ?? ?? ?? 48 8B 07 48 8B CF FF 50 30",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
+        },
+        {
+          "id": "r02_skill_float_table_thunk",
+          "label": "SkillComponent +0x1928 linear float table thunk",
+          "pattern": "48 8B 89 28 19 00 00 48 85 C9 0F 85 ?? ?? ?? ?? C3",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
+        },
+        {
+          "id": "r02_skill_float_table_lookup",
+          "label": "Skill linear float table lookup (+0x10/+0x18 stride 0x80)",
+          "pattern": "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 63 41 18 48 8D 59 10 45 33 C9",
+          "source": "155284 PE instruction bytes (2026-11-29 ammo-reload addendum)"
         }
       ],
       "fields": [
@@ -10255,11 +11068,30 @@
           "name": "rayAuxCallbackRva",
           "group": "unicore raycast",
           "checklist_group": "UniCore Raycast",
-          "kind": "contract",
+          "kind": "rva",
           "consumer": "RuntimeOffsetProfile::rayAuxCallbackRva",
-          "extract": "",
-          "status": "unsupported",
-          "note": "WORLD +0x1A0 callback is unproven; CN is never inherited."
+          "extract": "rip",
+          "rule": "r02_aux",
+          "offset": 0,
+          "mnemonic": "lea",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "UN-R01 static candidate (exact mov eax, 0xFEFF; and word [rcx+2], ax; ret body); active WORLD profile remains 0 until live acceptance."
+        },
+        {
+          "id": "ray_aux_callback_body_guard",
+          "name": "rayAuxCallbackBodyGuard",
+          "group": "unicore raycast",
+          "checklist_group": "UniCore Raycast",
+          "kind": "imm",
+          "extract": "referenced",
+          "reference": "ray_aux_callback_rva",
+          "pattern": "B8 FF FE 00 00 66 21 41 02 C3",
+          "offset": 0,
+          "operand": "imm",
+          "mnemonic": "mov",
+          "hidden": true,
+          "max_status": "candidate"
         },
         {
           "id": "ray_mask",
@@ -10271,7 +11103,8 @@
           "extract": "imm",
           "rule": "r02_ray_mask",
           "offset": 0,
-          "mnemonic": "movabs"
+          "mnemonic": "movabs",
+          "semantic_note": "UN-R01 confirmed setup+0x58 is a 64-bit preset hash key (not a bitmask); do not bitwise-OR low bits."
         },
         {
           "id": "ray_world_mask",
@@ -10283,7 +11116,8 @@
           "extract": "imm",
           "rule": "r02_ray_world_mask",
           "offset": 0,
-          "mnemonic": "movabs"
+          "mnemonic": "movabs",
+          "semantic_note": "UN-R01 preset hash key (not a bitmask); legacy 0x0690000000000015 / 0x0690000000000051 have zero hits in 155284."
         },
         {
           "id": "ray_object_fallback_mask",
@@ -10307,7 +11141,7 @@
           "consumer": "RuntimeOffsetProfile::rayBarrierMask",
           "extract": "",
           "status": "unsupported",
-          "note": "No verified current-build barrier mask; reserved for UN-R01 and live acceptance."
+          "note": "setup+0x58 is a 64-bit preset hash key (not a bitmask); no verified current-build barrier preset (remains 0 / unsupported)."
         },
         {
           "id": "fn_skill_struct_rva",
@@ -10551,7 +11385,9 @@
           "consumer": "SkillActiveSibling_RVA",
           "extract": "match",
           "rule": "r02_skill_entry_active_offset",
-          "hidden": true
+          "hidden": true,
+          "max_status": "candidate",
+          "require_live_acceptance": true
         },
         {
           "id": "skill_payload_sibling_rva",
@@ -10562,7 +11398,9 @@
           "consumer": "SkillPayloadSibling_RVA",
           "extract": "match",
           "rule": "r02_skill_entry_payload_offset",
-          "hidden": true
+          "hidden": true,
+          "max_status": "candidate",
+          "require_live_acceptance": true
         },
         {
           "id": "skill_entry_active_offset",
@@ -10602,6 +11440,147 @@
           "window_size": "0xC0"
         },
         {
+          "id": "skill_value_selector_rva",
+          "name": "FnSkillValueSelect_RVA",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "consumer": "RuntimeOffsetProfile::FnSkillValueSelect_RVA",
+          "extract": "match",
+          "rule": "r02_skill_value_selector",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Selects node+0x60 when evaluate=true and dword[node+0x48]!=0, else node+0x50; passive DMA reads cached slots only without lazy evaluation."
+        },
+        {
+          "id": "skill_value_eval_helper_rva",
+          "name": "FnSkillValueEvalHelper_RVA",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "consumer": "RuntimeOffsetProfile::FnSkillValueEvalHelper_RVA",
+          "extract": "call_target",
+          "reference": "skill_value_selector_rva",
+          "call_index": 0,
+          "window_size": 116,
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Native lazy-evaluation cache updater invoked by FnSkillValueSelect when dirty flags are set."
+        },
+        {
+          "id": "skill_entry_cached_value_offset",
+          "name": "SkillEntryCachedValue_Offset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "consumer": "RuntimeOffsetProfile::SkillEntryCachedValue_Offset",
+          "extract": "semantic_skeleton",
+          "reference": "skill_value_selector_rva",
+          "window_size": 128,
+          "steps": [
+            {
+              "mnemonic": "cmp",
+              "mem_disp": "0x48",
+              "non_stack_mem": true,
+              "register": "rcx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x60",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "max_gap": 32,
+              "register": "rbx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x50",
+              "non_stack_mem": true,
+              "max_gap": 12,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 1,
+          "capture": "mem",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "16-byte typed slot (+0xC==2 int32, +0xC==3 float32); active when dword[node+0x48]!=0. Not interchangeable with +0x50."
+        },
+        {
+          "id": "skill_value_selector_active_guard",
+          "name": "SkillValueSelectorActiveGuard",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "extract": "semantic_skeleton",
+          "reference": "skill_value_selector_rva",
+          "window_size": 128,
+          "steps": [
+            {
+              "mnemonic": "cmp",
+              "mem_disp": "0x48",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "register": "rcx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x60",
+              "non_stack_mem": true,
+              "max_gap": 32,
+              "register": "rbx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x50",
+              "non_stack_mem": true,
+              "max_gap": 12,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 0,
+          "capture": "mem",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_value_selector_base_guard",
+          "name": "SkillValueSelectorBaseGuard",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "extract": "semantic_skeleton",
+          "reference": "skill_value_selector_rva",
+          "window_size": 128,
+          "steps": [
+            {
+              "mnemonic": "cmp",
+              "mem_disp": "0x48",
+              "non_stack_mem": true,
+              "register": "rcx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x60",
+              "non_stack_mem": true,
+              "max_gap": 32,
+              "register": "rbx"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x50",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "max_gap": 12,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 2,
+          "capture": "mem",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
           "id": "input_action_state_offset",
           "name": "InputActionState_Offset",
           "group": "skill / ammo / reload",
@@ -10632,11 +11611,171 @@
           "name": "SkillFloatTable_Offset",
           "group": "skill / ammo / reload",
           "checklist_group": "Skill / Ammo / Reload",
-          "kind": "contract",
+          "kind": "member",
           "consumer": "RuntimeOffsetProfile::SkillFloatTable_Offset",
-          "extract": "",
-          "status": "unsupported",
-          "note": "Legacy GOSU +0x1240 / 0x4A is unsupported."
+          "extract": "mem",
+          "rule": "r02_skill_float_table_caller",
+          "offset": 0,
+          "mnemonic": "mov",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Linear float table root on SkillComponent (+0x1928 replaces invalid legacy +0x1240); CN Sojourn live confirmed ID 0x4A is consumed ammo ratio (0=full, 1=empty)."
+        },
+        {
+          "id": "skill_float_table_thunk_offset",
+          "name": "SkillFloatTableThunkOffset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "extract": "mem",
+          "rule": "r02_skill_float_table_thunk",
+          "offset": 0,
+          "mnemonic": "mov",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_float_table_caller_rva",
+          "name": "SkillFloatTableCallerRva",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "extract": "match",
+          "rule": "r02_skill_float_table_caller",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_float_table_lookup_rva",
+          "name": "FnSkillFloatTableLookup_RVA",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "consumer": "RuntimeOffsetProfile::FnSkillFloatTableLookup_RVA",
+          "extract": "call_target",
+          "reference": "skill_float_table_caller_rva",
+          "call_index": 0,
+          "window_size": 32,
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "Linear float table lookup/insert function (+0x10 entries, +0x18 count, 0x80 entry stride)."
+        },
+        {
+          "id": "skill_float_table_lookup_direct_rva",
+          "name": "SkillFloatTableLookupDirectRva",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "rva",
+          "extract": "match",
+          "rule": "r02_skill_float_table_lookup",
+          "hidden": true,
+          "max_status": "candidate"
+        },
+        {
+          "id": "skill_float_table_entries_offset",
+          "name": "SkillFloatTableEntries_Offset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "consumer": "RuntimeOffsetProfile::SkillFloatTableEntries_Offset",
+          "extract": "semantic_skeleton",
+          "reference": "skill_float_table_lookup_rva",
+          "window_size": 160,
+          "steps": [
+            {
+              "mnemonic": "movsxd",
+              "mem_disp": "0x18",
+              "non_stack_mem": true
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x10",
+              "non_stack_mem": true,
+              "capture": "mem",
+              "max_gap": 6
+            },
+            {
+              "mnemonic": "shl",
+              "imm_value": 7,
+              "max_gap": 40,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 1,
+          "capture": "mem",
+          "max_status": "candidate",
+          "require_live_acceptance": true
+        },
+        {
+          "id": "skill_float_table_count_offset",
+          "name": "SkillFloatTableCount_Offset",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "member",
+          "consumer": "RuntimeOffsetProfile::SkillFloatTableCount_Offset",
+          "extract": "semantic_skeleton",
+          "reference": "skill_float_table_lookup_rva",
+          "window_size": 160,
+          "steps": [
+            {
+              "mnemonic": "movsxd",
+              "mem_disp": "0x18",
+              "non_stack_mem": true,
+              "capture": "mem"
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x10",
+              "non_stack_mem": true,
+              "max_gap": 6
+            },
+            {
+              "mnemonic": "shl",
+              "imm_value": 7,
+              "max_gap": 40,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 0,
+          "capture": "mem",
+          "max_status": "candidate",
+          "require_live_acceptance": true
+        },
+        {
+          "id": "skill_float_table_stride_shift",
+          "name": "SkillFloatTableStride_Shift",
+          "group": "skill / ammo / reload",
+          "checklist_group": "Skill / Ammo / Reload",
+          "kind": "imm",
+          "consumer": "RuntimeOffsetProfile::SkillFloatTableStride_Shift",
+          "extract": "semantic_skeleton",
+          "reference": "skill_float_table_lookup_rva",
+          "window_size": 160,
+          "steps": [
+            {
+              "mnemonic": "movsxd",
+              "mem_disp": "0x18",
+              "non_stack_mem": true
+            },
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x10",
+              "non_stack_mem": true,
+              "max_gap": 6
+            },
+            {
+              "mnemonic": "shl",
+              "imm_value": 7,
+              "capture": "imm",
+              "max_gap": 40,
+              "register": "rcx"
+            }
+          ],
+          "capture_step": 2,
+          "capture": "imm",
+          "max_status": "candidate",
+          "require_live_acceptance": true,
+          "semantic_note": "1 << 7 = 0x80 bytes per linear float table entry (ID at +0x00, float value at +0x30)."
         },
         {
           "id": "input_reload_limit_offset",
@@ -10669,7 +11808,7 @@
           "consumer": "RuntimeOffsetProfile::AmmoSkillPair_ID",
           "extract": "",
           "status": "unsupported",
-          "note": "Legacy GOSU pair (0x9, 0x35) is unsupported."
+          "note": "No universal hero-independent pair; CN Sojourn live probe observed (0xD, 0x35) rather than legacy GOSU (0x9, 0x35)."
         }
       ],
       "constraints": [],
@@ -10954,11 +12093,15 @@
         {
           "id": "read_skill_container",
           "name": "WORLD155284::ReadSkillContainer",
-          "body": "owner = read64(skill_component + 8)\ncontainer = owner + ${skill_container_default_offset} when family == 0\nindexed = read64(owner + ${skill_container_indexed_offset})\nbucket = indexed + (((id & ${skill_bucket_mask}) + 1) << ${skill_bucket_shift})\nentry = find_unique(bucket, ${skill_entry_stride}, id)\nactive = read_u32(entry + ${skill_entry_active_offset})\npayload_address = entry + ${skill_entry_payload_offset}\n// +0xC8 is recovered; legacy +0xB8 is not substituted.",
+          "body": "owner = read64(skill_component + 8)\ncontainer = owner + ${skill_container_default_offset} when family == 0\nindexed = read64(owner + ${skill_container_indexed_offset})\nbucket = indexed + (((id & ${skill_bucket_mask}) + 1) << ${skill_bucket_shift})\nentry = find_unique(bucket, ${skill_entry_stride}, id)\nmode48 = read_u32(entry + ${skill_entry_active_offset})\nslot = entry + (mode48 != 0 ? ${skill_entry_cached_value_offset} : ${skill_entry_payload_offset})\ntype_tag = read_u32(slot + 0xC)  // 2 = int32, 3 = float32 (unknown tag -> unknown)\n// +0xC8 replaces legacy +0xB8; hero index is hero-specific (CN Sojourn live: (0xD, 0x35)).\n// Linear float table root: SkillComponent + ${skill_float_table_offset} (entries +${skill_float_table_entries_offset}, count +${skill_float_table_count_offset}, stride 1<<${skill_float_table_stride_shift} = 0x80; ID 0x4A = consumed ratio).",
           "max_status": "candidate",
           "requires": [
             "fn_skill_struct_rva",
-            "skill_struct_check_rva"
+            "skill_struct_check_rva",
+            "skill_value_selector_rva",
+            "skill_entry_cached_value_offset",
+            "skill_float_table_offset",
+            "skill_float_table_lookup_rva"
           ]
         }
       ],
@@ -11010,6 +12153,42 @@
         {
           "field": "ray_mask",
           "secondary": "ray_world_mask",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "ray_aux_callback_rva",
+          "secondary": "ray_aux_callback_body_guard",
+          "relation": "present",
+          "strict": true
+        },
+        {
+          "field": "skill_entry_active_offset",
+          "secondary": "skill_value_selector_active_guard",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "skill_entry_payload_offset",
+          "secondary": "skill_value_selector_base_guard",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "skill_entry_cached_value_offset",
+          "secondary": "skill_value_selector_active_guard",
+          "relation": "present",
+          "strict": true
+        },
+        {
+          "field": "skill_float_table_offset",
+          "secondary": "skill_float_table_thunk_offset",
+          "relation": "equal",
+          "strict": true
+        },
+        {
+          "field": "skill_float_table_lookup_rva",
+          "secondary": "skill_float_table_lookup_direct_rva",
           "relation": "equal",
           "strict": true
         }

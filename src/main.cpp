@@ -3,9 +3,11 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <dwmapi.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dcomp.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <imgui.h>
 #include <imgui_impl_win32.h>
@@ -16,6 +18,58 @@
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 namespace {
+enum AccentState : DWORD {
+    ACCENT_DISABLED = 0,
+    ACCENT_ENABLE_BLURBEHIND = 3,
+    ACCENT_ENABLE_ACRYLICBLURBEHIND = 4,
+};
+struct AccentPolicy {
+    DWORD state{};
+    DWORD flags{};
+    DWORD gradient_color{};
+    DWORD animation_id{};
+};
+struct WindowCompositionAttribData {
+    DWORD attrib{};
+    PVOID pv_data{};
+    SIZE_T cb_data{};
+};
+using SetWindowCompositionAttributeFn = BOOL(WINAPI*)(HWND, WindowCompositionAttribData*);
+
+void apply_window_backdrop(HWND window, bool acrylic) {
+    // Enable Win11 crisp rounded corners and dark mode framing when supported.
+    constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
+    constexpr DWORD kDwmwaWindowCornerPreference = 33;
+    constexpr DWORD kDwmwcpRound = 2;
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(window, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
+    const DWORD corner = kDwmwcpRound;
+    DwmSetWindowAttribute(window, kDwmwaWindowCornerPreference, &corner, sizeof(corner));
+
+    bool wca_applied = false;
+    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        if (const auto set_wca = reinterpret_cast<SetWindowCompositionAttributeFn>(
+                GetProcAddress(user32, "SetWindowCompositionAttribute"))) {
+            AccentPolicy policy{};
+            if (acrylic) {
+                policy.state = ACCENT_ENABLE_ACRYLICBLURBEHIND;
+                policy.flags = 2;
+                // Subtle midnight sapphire-obsidian tint (AABBGGRR) beneath glass panels.
+                policy.gradient_color = 0x6616110Du;
+            } else {
+                policy.state = ACCENT_DISABLED;
+            }
+            WindowCompositionAttribData data{19 /* WCA_ACCENT_POLICY */, &policy, sizeof(policy)};
+            wca_applied = set_wca(window, &data) != FALSE;
+        }
+    }
+    if (!wca_applied) {
+        constexpr DWORD kDwmwaSystemBackdropType = 38;
+        const DWORD backdrop = acrylic ? 3u /* DWMSBT_TRANSIENTWINDOW */ : 1u /* DWMSBT_NONE */;
+        DwmSetWindowAttribute(window, kDwmwaSystemBackdropType, &backdrop, sizeof(backdrop));
+    }
+}
+
 ID3D11Device* device{};
 ID3D11DeviceContext* context{};
 IDXGISwapChain1* swap_chain{};
@@ -92,9 +146,9 @@ LRESULT WINAPI procedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam
             if (bottom && left) return HTBOTTOMLEFT; if (bottom && right) return HTBOTTOMRIGHT;
             if (left) return HTLEFT; if (right) return HTRIGHT; if (top) return HTTOP; if (bottom) return HTBOTTOM;
         }
-        const int language_left=static_cast<int>((ud::theme::sidebar_width+22)*scale);
-        if(point.y>=15*scale && point.y<49*scale && point.x>=language_left && point.x<language_left+156*scale) return HTCLIENT;
-        if (point.y < ud::theme::header_height * scale && point.x < area.right - 100 * scale) return HTCAPTION;
+        const int toolbar_left = static_cast<int>((ud::theme::sidebar_width + 20) * scale);
+        if (point.y >= 12 * scale && point.y < 52 * scale && point.x >= toolbar_left && point.x < toolbar_left + 356 * scale) return HTCLIENT;
+        if (point.y < ud::theme::header_height * scale && point.x < area.right - 138 * scale) return HTCAPTION;
         return HTCLIENT;
     }
     case WM_SIZE:
@@ -131,39 +185,106 @@ void print(const std::string& message, bool error = false) {
     const auto handle = GetStdHandle(error ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
     if (handle && handle != INVALID_HANDLE_VALUE) { DWORD written{}; WriteFile(handle, message.data(), static_cast<DWORD>(message.size()), &written, nullptr); }
 }
+
+void save_backbuffer_png(const ud::fs::path& out_path) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Texture2D> back;
+    if (FAILED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&back)))) throw std::runtime_error("Cannot get swapchain buffer");
+    D3D11_TEXTURE2D_DESC desc{}; back->GetDesc(&desc);
+    D3D11_TEXTURE2D_DESC stage_desc = desc;
+    stage_desc.BindFlags = 0; stage_desc.Usage = D3D11_USAGE_STAGING;
+    stage_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ; stage_desc.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device->CreateTexture2D(&stage_desc, nullptr, &staging))) throw std::runtime_error("Cannot create staging texture");
+    context->CopyResource(staging.Get(), back.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) throw std::runtime_error("Cannot map staging texture");
+    std::vector<uint8_t> bgra(static_cast<size_t>(desc.Width) * desc.Height * 4);
+    for (UINT y = 0; y < desc.Height; ++y) {
+        const auto* src = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+        auto* dst = bgra.data() + static_cast<size_t>(y) * desc.Width * 4;
+        for (UINT x = 0; x < desc.Width; ++x) {
+            // Composite premultiplied glass over a soft blurred desktop backdrop so translucency is visible in offline snapshots.
+            const float fx = static_cast<float>(x) / std::max(1u, desc.Width);
+            const float fy = static_cast<float>(y) / std::max(1u, desc.Height);
+            const float bg_r = 22.f + 36.f * (1.f - fx) * (1.f - fy) + 28.f * fx * fy;
+            const float bg_g = 28.f + 44.f * fx * (1.f - fy) + 18.f * (1.f - fx);
+            const float bg_b = 46.f + 68.f * fx + 34.f * (1.f - fy);
+            const float a = src[x * 4 + 3] / 255.f;
+            const float inv = 1.f - a;
+            dst[x * 4 + 0] = static_cast<uint8_t>(std::clamp(src[x * 4 + 0] + bg_b * inv, 0.f, 255.f));
+            dst[x * 4 + 1] = static_cast<uint8_t>(std::clamp(src[x * 4 + 1] + bg_g * inv, 0.f, 255.f));
+            dst[x * 4 + 2] = static_cast<uint8_t>(std::clamp(src[x * 4 + 2] + bg_r * inv, 0.f, 255.f));
+            dst[x * 4 + 3] = 255;
+        }
+    }
+    context->Unmap(staging.Get(), 0);
+    if (!out_path.parent_path().empty()) ud::fs::create_directories(out_path.parent_path());
+    ComPtr<IWICImagingFactory> factory; ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder; ComPtr<IWICBitmapFrameEncode> frame;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromFilename(out_path.c_str(), GENERIC_WRITE)) ||
+        FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
+        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(encoder->CreateNewFrame(&frame, nullptr)) ||
+        FAILED(frame->Initialize(nullptr)) ||
+        FAILED(frame->SetSize(desc.Width, desc.Height)))
+        throw std::runtime_error("Cannot initialize PNG encoder");
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(frame->SetPixelFormat(&fmt)) ||
+        FAILED(frame->WritePixels(desc.Height, desc.Width * 4, static_cast<UINT>(bgra.size()), bgra.data())) ||
+        FAILED(frame->Commit()) || FAILED(encoder->Commit()))
+        throw std::runtime_error("Cannot write UI snapshot PNG");
+}
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     bool headless=false;
+    bool com_init = false, class_registered = false, win32_init = false, dx11_init = false;
+    HWND window{};
+    const wchar_t* class_name = L"UnleashedDumperV2";
+    auto cleanup_gui = [&]() {
+        current_app = nullptr;
+        if (dx11_init) { ImGui_ImplDX11_Shutdown(); dx11_init = false; }
+        if (win32_init) { ImGui_ImplWin32_Shutdown(); win32_init = false; }
+        if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
+        if (window && IsWindow(window)) { DestroyWindow(window); window = nullptr; }
+        release_graphics();
+        if (class_registered) { UnregisterClassW(class_name, instance); class_registered = false; }
+        if (com_init) { CoUninitialize(); com_init = false; }
+    };
     try {
         int count{};
         auto argv = CommandLineToArgvW(GetCommandLineW(), &count);
         if (!argv) return 2;
         for(int i=1;i<count;++i) {
             const std::wstring arg=argv[i];
-            if(arg==L"--scan"||arg==L"--dma"||arg==L"--latest"||arg==L"--help") headless=true;
+            if(arg==L"--scan"||arg==L"--dma"||arg==L"--dump-pe"||arg==L"--latest"||arg==L"--help"||arg==L"--snapshot") headless=true;
         }
-        ud::fs::path scan_path, open_path, output;
+        ud::fs::path scan_path, open_path, output, snapshot_path;
         std::string region, version;
-        bool dma = false, help = false, latest = false;
+        bool dma = false, dump_pe = false, help = false, latest = false;
         for (int i = 1; i < count; ++i) {
             const std::wstring arg = argv[i];
             if (arg == L"--scan" && i + 1 < count) scan_path = argv[++i];
             else if (arg == L"--open" && i + 1 < count) open_path = argv[++i];
             else if (arg == L"--out" && i + 1 < count) output = argv[++i];
+            else if (arg == L"--snapshot" && i + 1 < count) snapshot_path = argv[++i];
             else if (arg == L"--region" && i + 1 < count) region = ud::utf8(argv[++i]);
             else if (arg == L"--version" && i + 1 < count) version = ud::utf8(argv[++i]);
             else if (arg == L"--dma") dma = true;
+            else if (arg == L"--dump-pe") dump_pe = true;
             else if (arg == L"--latest") latest = true;
             else if (arg == L"--help") help = true;
-            else { LocalFree(argv); throw std::runtime_error("参数无效。使用 --scan <PE或采集目录> --out <导出位置>，或 --open <文件> 打开界面"); }
+            else { LocalFree(argv); throw std::runtime_error("参数无效。使用 --scan <PE或采集目录> --out <导出位置>，--dump-pe --out <目录>，或 --open <文件> 打开界面"); }
         }
         LocalFree(argv);
-        if (help) { print("UnleashedDumperV2 --scan <PE|capture> --region CN|WORLD|NEXON --out <directory> [--version <name>]\nUnleashedDumperV2 --open <PE|report.json|result.json> [--region CN|WORLD|NEXON] [--version <name>] [--out <directory>]\nUnleashedDumperV2 --latest\nUnleashedDumperV2 --dma --region CN|WORLD|NEXON --out <directory> [--version <name>]\n"); return 0; }
+        if (help) { print("UnleashedDumperV2 --scan <PE|capture> --region CN|WORLD|NEXON --out <directory> [--version <name>]\nUnleashedDumperV2 --open <PE|report.json|result.json> [--region CN|WORLD|NEXON] [--version <name>] [--out <directory>]\nUnleashedDumperV2 --latest\nUnleashedDumperV2 --dma --region CN|WORLD|NEXON --out <directory> [--version <name>]\nUnleashedDumperV2 --dump-pe --out <directory>\n"); return 0; }
         if (!region.empty() && region != "CN" && region != "WORLD" && region != "NEXON") throw std::runtime_error("请选择 CN、WORLD 或 NEXON");
         if (region.empty() && !version.empty()) throw std::runtime_error("手填版本需要同时选择 --region CN、WORLD 或 NEXON");
-        if (unsigned(!scan_path.empty()) + unsigned(!open_path.empty()) + unsigned(dma) + unsigned(latest) > 1)
-            throw std::runtime_error("请选择一种输入：文件分析、打开界面、DMA 或版本查询");
+        if (unsigned(!scan_path.empty()) + unsigned(!open_path.empty()) + unsigned(dma) + unsigned(dump_pe) + unsigned(latest) > 1)
+            throw std::runtime_error("请选择一种输入：文件分析、打开界面、DMA、PE 导出或版本查询");
         if (latest) {
             const auto candidates = ud::latest_versions();
             for (const auto& line : candidates) {
@@ -173,6 +294,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             return std::all_of(candidates.begin(), candidates.end(), [](const ud::VersionLine& line) { return line.error.empty() && !line.variants.empty(); }) ? 0 : 3;
         }
         const auto runtime = ud::executable_dir();
+        if (dump_pe) {
+            if (!region.empty() || !version.empty() || !snapshot_path.empty())
+                throw std::runtime_error("--dump-pe 不能与 --region、--version 或 --snapshot 混用");
+            if (output.empty()) throw std::runtime_error("PE 镜像导出需要 --out 指定输出目录");
+            ud::DmaSession session(runtime);
+            auto image = session.capture({}, {});
+            ud::fs::create_directories(output);
+            const auto summary = ud::save_pe_dump(image, output);
+            print(ud::utf8(summary.pe_path.wstring()) + "\n");
+            print(ud::utf8(summary.coverage_path.wstring()) + "\n");
+            return summary.code_complete ? 0 : 3;
+        }
         if (!scan_path.empty() || dma) {
             if (region.empty()) throw std::runtime_error("使用 --region CN、WORLD 或 NEXON 选择本次线路");
             if (output.empty()) throw std::runtime_error("命令行扫描需要 --out 指定导出位置");
@@ -186,15 +319,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             print(ud::utf8(directory.wstring()) + "\n");
             return result.located_count() ? 0 : 3;
         }
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        com_init = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
         ImGui_ImplWin32_EnableDpiAwareness();
-        WNDCLASSEXW klass{sizeof(WNDCLASSEXW), CS_CLASSDC, procedure, 0, 0, instance, nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"UnleashedDumperV2", nullptr};
+        WNDCLASSEXW klass{sizeof(WNDCLASSEXW), CS_CLASSDC, procedure, 0, 0, instance, nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, class_name, nullptr};
         if (!RegisterClassExW(&klass)) throw std::runtime_error("无法建立原生窗口");
+        class_registered = true;
         const float scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{0,0}, MONITOR_DEFAULTTOPRIMARY));
         MONITORINFO monitor{sizeof(monitor)}; GetMonitorInfoW(MonitorFromPoint(POINT{0,0}, MONITOR_DEFAULTTOPRIMARY), &monitor);
         const int width = std::min(static_cast<int>(1280 * scale), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left - 32));
         const int height = std::min(static_cast<int>(820 * scale), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top - 32));
-        const auto window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, klass.lpszClassName, L"Unleashed Dumper V2", WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, klass.lpszClassName, L"Unleashed Dumper V2", WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
             monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2, monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2,
             width, height, nullptr, nullptr, instance, nullptr);
         if (!window) throw std::runtime_error("无法建立程序窗口");
@@ -202,9 +336,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         ud::load_ui_assets(device,runtime);
         IMGUI_CHECKVERSION(); ImGui::CreateContext();
         ud::initialize_theme(scale);
-        ImGui_ImplWin32_Init(window); ImGui_ImplDX11_Init(device, context);
+        win32_init = ImGui_ImplWin32_Init(window);
+        if (!win32_init) throw std::runtime_error("无法初始化 Win32 界面后端");
+        dx11_init = ImGui_ImplDX11_Init(device, context);
+        if (!dx11_init) throw std::runtime_error("无法初始化 DirectX 11 界面后端");
+        int exit_code = 0;
         {
             ud::App app(runtime); current_app = &app;
+            bool last_acrylic = app.view().glass_acrylic;
+            apply_window_backdrop(window, last_acrylic);
             if (!region.empty()) app.select_line(region == "CN" ? 0 : region == "WORLD" ? 1 : 2);
             app.set_version(version);
             if (!output.empty()) app.set_output(output);
@@ -215,6 +355,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 FLASHWINFO attention{sizeof(attention),window,FLASHW_TRAY,3,0}; FlashWindowEx(&attention);
             }
             bool finished = false;
+            int snapshot_frames = 0;
             while (!finished) {
                 MSG message{};
                 while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -222,6 +363,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                     if (message.message == WM_QUIT) finished = true;
                 }
                 if (finished) break;
+                const bool want_acrylic = app.view().glass_acrylic;
+                if (want_acrylic != last_acrylic) { last_acrylic = want_acrylic; apply_window_backdrop(window, last_acrylic); }
                 if (close_after_task && !app.view().busy) { PostMessageW(window, WM_CLOSE, 0, 0); continue; }
                 if (IsIconic(window)) { Sleep(20); continue; }
                 if (resize_width && resize_height) {
@@ -236,18 +379,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 const float clear[]{0,0,0,0};
                 context->OMSetRenderTargets(1, &render_target, nullptr); context->ClearRenderTargetView(render_target, clear);
                 ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+                if (!snapshot_path.empty()) {
+                    const auto snap_state = app.view();
+                    if (!snap_state.busy && ++snapshot_frames >= 8) {
+                        if (snap_state.error) {
+                            print(snap_state.message + "\n", true);
+                            exit_code = 3;
+                        } else {
+                            save_backbuffer_png(snapshot_path);
+                        }
+                        finished = true;
+                    }
+                }
                 const auto status = swap_chain->Present(1, 0);
                 if (status == DXGI_STATUS_OCCLUDED) Sleep(20);
                 else if (FAILED(status)) throw std::runtime_error("DirectX 显示设备不可用，请重新打开程序");
             }
             current_app = nullptr;
         }
-        ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
-        release_graphics(); UnregisterClassW(klass.lpszClassName, instance); CoUninitialize();
-        return 0;
+        cleanup_gui();
+        return exit_code;
     } catch (const std::exception& error) {
-        current_app = nullptr;
-        release_graphics();
+        cleanup_gui();
         print(std::string(error.what()) + "\n", true);
         if (!headless)
             MessageBoxW(nullptr, ud::wide(error.what()).c_str(), L"Unleashed Dumper V2", MB_OK | MB_ICONERROR);

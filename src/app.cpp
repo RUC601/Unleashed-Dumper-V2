@@ -1,5 +1,6 @@
 #include "app.hpp"
 #include "json.hpp"
+#include <windows.h>
 #include <fstream>
 
 namespace ud {
@@ -7,17 +8,50 @@ App::App(fs::path runtime) : runtime_(std::move(runtime)) {
     state_.output=runtime_/"dumps";
     const auto settings=runtime_/"settings.json";
     if(fs::exists(settings)) {
-        try { state_.language=json::text(json::load(settings),"language")=="en"?Language::English:Language::Chinese; }
-        catch(const std::exception&) { state_.message="Language setting could not be read; using Chinese"; }
+        try {
+            const auto doc = json::load(settings);
+            const auto parsed_lang = json::text(doc,"language")=="en"?Language::English:Language::Chinese;
+            const auto parsed_acrylic = json::flag(doc,"glass_acrylic",true);
+            state_.language = parsed_lang;
+            state_.glass_acrylic = parsed_acrylic;
+        }
+        catch(const std::exception&) { state_.message="Settings could not be read; using defaults"; }
+    }
+}
+void App::save_settings_locked() {
+    const auto target = runtime_ / "settings.json";
+    auto tmp = target;
+    tmp += L".tmp." + std::to_wstring(GetCurrentProcessId());
+    {
+        std::ofstream settings(tmp, std::ios::binary | std::ios::trunc);
+        settings << "{\"language\":\"" << (state_.language==Language::English?"en":"zh")
+                 << "\",\"glass_acrylic\":" << (state_.glass_acrylic?"true":"false") << "}\n";
+        if (!settings) {
+            settings.close();
+            std::error_code ignored; fs::remove(tmp, ignored);
+            state_.error=true; state_.message="Settings changed for this session; settings.json could not be saved";
+            return;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ignored; fs::remove(tmp, ignored);
+        state_.error=true; state_.message="Settings changed for this session; settings.json could not be saved";
     }
 }
 void App::set_language(Language language) {
     std::scoped_lock lock(mutex_); state_.language=language;
-    std::ofstream settings(runtime_/"settings.json",std::ios::binary);
-    settings << "{\"language\":\"" << (language==Language::English?"en":"zh") << "\"}\n";
-    if(!settings) { state_.error=true; state_.message="Language changed for this session; settings could not be saved"; }
+    save_settings_locked();
 }
-App::~App() { worker_.request_stop(); if (worker_.joinable()) worker_.join(); dma_.reset(); }
+void App::set_glass_acrylic(bool enabled) {
+    std::scoped_lock lock(mutex_); state_.glass_acrylic=enabled;
+    save_settings_locked();
+}
+App::~App() {
+    worker_.request_stop();
+    if (worker_.joinable()) worker_.join();
+    std::shared_ptr<DmaSession> old_dma;
+    { std::scoped_lock lock(mutex_); old_dma = std::move(dma_); }
+}
 ViewState App::view() const { std::scoped_lock lock(mutex_); return state_; }
 void App::progress(float value, const std::string& text) {
     std::scoped_lock lock(mutex_); state_.progress = value; state_.message = text;
@@ -75,26 +109,34 @@ void App::open(const fs::path& file, bool scan_immediately) {
     const auto current = view();
     if (current.busy) return;
     task("打开输入", [this, file, scan_immediately, region = current.versions.region(), version = current.versions.version(), output = current.output](std::stop_token stop) {
+        if (!fs::exists(file))
+            throw std::runtime_error("无法打开文件：" + utf8(file.filename().wstring()));
         if (file.extension() == L".json" && json::text(json::load(file), "schema") == "unleashed-dumper-result/2") {
             auto result = std::make_shared<Result>(load_result(file));
-            dma_.reset();
-            std::scoped_lock lock(mutex_);
-            state_.connected = false;
-            state_.result = result; state_.message = "已打开保存结果"; state_.can_scan = false;
-            for (size_t i = 0; i < state_.versions.candidates.size(); ++i) if (state_.versions.candidates[i].region == result->region) {
-                state_.versions.select(static_cast<int>(i)); state_.versions.entered[i] = result_version(*result); break;
+            std::shared_ptr<DmaSession> old_dma;
+            {
+                std::scoped_lock lock(mutex_);
+                old_dma = std::move(dma_);
+                state_.connected = false;
+                state_.result = result; state_.message = "已打开保存结果"; state_.can_scan = false;
+                for (size_t i = 0; i < state_.versions.candidates.size(); ++i) if (state_.versions.candidates[i].region == result->region) {
+                    state_.versions.select(static_cast<int>(i)); state_.versions.entered[i] = result_version(*result); break;
+                }
+                state_.saved = file.parent_path();
+                state_.input_name = utf8(file.filename().wstring()); input_.clear(); device_selected_ = false;
             }
-            state_.saved = file.parent_path();
-            state_.input_name = utf8(file.filename().wstring()); input_.clear(); device_selected_ = false;
             return;
         }
         // Selecting an offline source relinquishes the hardware session. Keeping
         // it alive here would block a second tool while this app only reads files.
-        dma_.reset();
         {
-            std::scoped_lock lock(mutex_);
-            state_.connected = false; device_selected_ = false;
-            state_.can_scan = false; input_.clear();
+            std::shared_ptr<DmaSession> old_dma;
+            {
+                std::scoped_lock lock(mutex_);
+                old_dma = std::move(dma_);
+                state_.connected = false; device_selected_ = false;
+                state_.can_scan = false; input_.clear();
+            }
         }
         const bool analyze = scan_immediately && !region.empty();
         if (analyze) {
@@ -120,19 +162,59 @@ void App::connect() {
 }
 void App::disconnect() {
     task("断开 DMA", [this](std::stop_token) {
-        dma_.reset();
-        std::scoped_lock lock(mutex_); state_.connected = false;
-        if (device_selected_) { device_selected_ = false; state_.can_scan = false; state_.input_name.clear(); }
-        state_.message = "DMA 已断开";
+        std::shared_ptr<DmaSession> old_dma;
+        {
+            std::scoped_lock lock(mutex_);
+            old_dma = std::move(dma_);
+            state_.connected = false;
+            if (device_selected_) { device_selected_ = false; state_.can_scan = false; state_.input_name.clear(); }
+            state_.message = "DMA 已断开";
+        }
     });
 }
 void App::run() {
     const auto current = view();
     if (!current.can_scan || current.versions.selected < 0) return;
     task("开始分析", [this, region = current.versions.region(), version = current.versions.version(), output = current.output](std::stop_token stop) {
+        std::shared_ptr<DmaSession> session;
+        fs::path file_path;
+        bool use_dma = false;
+        {
+            std::scoped_lock lock(mutex_);
+            use_dma = device_selected_;
+            session = dma_;
+            file_path = input_;
+        }
         const auto update = [this](float p, const std::string& t) { progress(p, t); };
-        auto image = device_selected_ ? dma_->capture(stop, update) : Image::load(input_, stop, update);
+        if (use_dma && !session) throw std::runtime_error("DMA 已断开，请重新连接");
+        auto image = use_dma ? session->capture(stop, update) : Image::load(file_path, stop, update);
         finish(scan(image, runtime_ / "rules.json", runtime_, region, stop, update), version, output);
+    });
+}
+void App::dump_pe(const fs::path& parent) {
+    const auto current = view();
+    if (current.busy || !current.connected) return;
+    const auto target_dir = parent.empty() ? current.output / "pe-dumps" : parent;
+    task("DMA 采集并导出 IDA PE 镜像", [this, target_dir](std::stop_token stop) {
+        std::shared_ptr<DmaSession> session;
+        {
+            std::scoped_lock lock(mutex_);
+            session = dma_;
+        }
+        if (!session) throw std::runtime_error("DMA 未连接，请先连接 DMA");
+        const auto update = [this](float p, const std::string& t) { progress(std::min(0.85f, p * 4.5f), t); };
+        auto image = session->capture(stop, update);
+        if (stop.stop_requested() || image.cancelled) {
+            progress(0.f, "PE 镜像采集已取消");
+            return;
+        }
+        progress(0.90f, "正在重建内存布局 PE 与覆盖清单…");
+        const auto summary = save_pe_dump(image, target_dir);
+        std::scoped_lock lock(mutex_);
+        state_.saved = summary.pe_path.parent_path();
+        state_.progress = 1.f;
+        state_.message = "PE 镜像已导出：" + utf8(summary.pe_path.filename().wstring()) +
+            (summary.code_complete ? "（代码完整）" : "（含缺页，详见 coverage.json）");
     });
 }
 void App::cancel() { worker_.request_stop(); progress(view().progress, "正在取消，保留已取得的部分结果"); }

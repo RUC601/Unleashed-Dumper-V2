@@ -6,6 +6,7 @@
 namespace ud {
 struct ViewState {
     bool busy{}, connected{}, can_scan{}, error{};
+    bool glass_acrylic{true};
     Language language{Language::Chinese};
     float progress{};
     std::string message{"打开已有 Dump，或连接 DMA 后开始扫描"}, input_name;
@@ -22,6 +23,7 @@ public:
     void connect();
     void disconnect();
     void run();
+    void dump_pe(const fs::path& parent);
     void cancel();
     void save(const fs::path& parent);
     void fetch_version();
@@ -29,7 +31,9 @@ public:
     void set_version(const std::string& version);
     void set_output(const fs::path& output);
     void set_language(Language language);
+    void set_glass_acrylic(bool enabled);
 private:
+    void save_settings_locked();
     void task(const std::string& message, std::function<void(std::stop_token)> work);
     void progress(float value, const std::string& message);
     void finish(Result result, const std::string& version, const fs::path& output);
