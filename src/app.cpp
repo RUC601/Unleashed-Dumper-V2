@@ -5,15 +5,20 @@
 
 namespace ud {
 App::App(fs::path runtime) : runtime_(std::move(runtime)) {
-    state_.output=runtime_/"dumps";
+    state_.output = runtime_ / "output";
     const auto settings=runtime_/"settings.json";
     if(fs::exists(settings)) {
         try {
             const auto doc = json::load(settings);
             const auto parsed_lang = json::text(doc,"language")=="en"?Language::English:Language::Chinese;
             const auto parsed_acrylic = json::flag(doc,"glass_acrylic",true);
+            int parsed_preset = 1;
+            if (doc.HasMember("glass_preset") && doc["glass_preset"].IsInt()) {
+                parsed_preset = std::clamp(doc["glass_preset"].GetInt(), 0, 3);
+            }
             state_.language = parsed_lang;
             state_.glass_acrylic = parsed_acrylic;
+            state_.glass_preset = parsed_preset;
         }
         catch(const std::exception&) { state_.message="Settings could not be read; using defaults"; }
     }
@@ -25,7 +30,8 @@ void App::save_settings_locked() {
     {
         std::ofstream settings(tmp, std::ios::binary | std::ios::trunc);
         settings << "{\"language\":\"" << (state_.language==Language::English?"en":"zh")
-                 << "\",\"glass_acrylic\":" << (state_.glass_acrylic?"true":"false") << "}\n";
+                 << "\",\"glass_acrylic\":" << (state_.glass_acrylic?"true":"false")
+                 << ",\"glass_preset\":" << state_.glass_preset << "}\n";
         if (!settings) {
             settings.close();
             std::error_code ignored; fs::remove(tmp, ignored);
@@ -45,6 +51,11 @@ void App::set_language(Language language) {
 void App::set_glass_acrylic(bool enabled) {
     std::scoped_lock lock(mutex_); state_.glass_acrylic=enabled;
     save_settings_locked();
+}
+void App::set_glass_preset(int preset, bool persist) {
+    std::scoped_lock lock(mutex_);
+    state_.glass_preset = std::clamp(preset, 0, 3);
+    if (persist) save_settings_locked();
 }
 App::~App() {
     worker_.request_stop();
@@ -139,6 +150,22 @@ void App::open(const fs::path& file, bool scan_immediately) {
             }
         }
         const bool analyze = scan_immediately && !region.empty();
+        std::string detected_region;
+        std::string detected_version;
+        if (!analyze && region.empty()) {
+            auto cov_path = file;
+            cov_path.replace_extension(L".coverage.json");
+            if (fs::exists(cov_path)) {
+                try {
+                    const auto cov = json::load(cov_path);
+                    const auto r = json::text(cov, "region");
+                    if (r == "CN" || r == "WORLD" || r == "NEXON") {
+                        detected_region = r;
+                        detected_version = json::text(cov, "archive_version");
+                    }
+                } catch (const std::exception&) {}
+            }
+        }
         if (analyze) {
             auto image = Image::load(file, stop, [this](float p, const std::string& t) { progress(p, t); });
             auto result = scan(image, runtime_ / "rules.json", runtime_, region, stop, [this](float p, const std::string& t) { progress(p, t); });
@@ -146,7 +173,22 @@ void App::open(const fs::path& file, bool scan_immediately) {
         } else { std::scoped_lock lock(mutex_); state_.result.reset(); }
         std::scoped_lock lock(mutex_);
         input_ = file; device_selected_ = false; state_.input_name = utf8(file.filename().wstring()); state_.can_scan = true;
-        if (!analyze) { state_.saved.clear(); state_.message = "已选择输入，选择线路和版本后开始分析"; }
+        if (!detected_region.empty() && state_.versions.selected < 0) {
+            for (size_t i = 0; i < state_.versions.candidates.size(); ++i) {
+                if (state_.versions.candidates[i].region == detected_region) {
+                    state_.versions.select(static_cast<int>(i));
+                    if (!detected_version.empty() && state_.versions.entered[i].empty())
+                        state_.versions.entered[i] = detected_version;
+                    break;
+                }
+            }
+        }
+        if (!analyze) {
+            state_.saved.clear();
+            state_.message = state_.versions.selected >= 0
+                ? "已选择输入，可点击开始分析"
+                : "已选择输入，请先在上方选择线路和版本后开始分析";
+        }
     });
 }
 void App::connect() {
@@ -194,8 +236,16 @@ void App::run() {
 void App::dump_pe(const fs::path& parent) {
     const auto current = view();
     if (current.busy || !current.connected) return;
-    const auto target_dir = parent.empty() ? current.output / "pe-dumps" : parent;
-    task("DMA 采集并导出 IDA PE 镜像", [this, target_dir](std::stop_token stop) {
+    if (current.versions.selected < 0) {
+        std::scoped_lock lock(mutex_);
+        state_.error = true;
+        state_.message = "请先在左侧选择线路（CN / World / Nexon）后再导出 PE 镜像";
+        return;
+    }
+    const auto root_dir = parent.empty() ? current.output : parent;
+    const auto region = current.versions.region();
+    const auto entered_version = current.versions.version();
+    task("DMA 采集并导出 IDA PE 镜像", [this, root_dir, region, entered_version](std::stop_token stop) {
         std::shared_ptr<DmaSession> session;
         {
             std::scoped_lock lock(mutex_);
@@ -209,8 +259,15 @@ void App::dump_pe(const fs::path& parent) {
             return;
         }
         progress(0.90f, "正在重建内存布局 PE 与覆盖清单…");
-        const auto summary = save_pe_dump(image, target_dir);
+        const std::string raw_ver = !entered_version.empty() ? entered_version : image.version;
+        const std::string folder_ver = archive_version_folder(region, raw_ver);
+        const fs::path target_dir = allocate_pe_dump_dir(root_dir, region, folder_ver);
+        const auto summary = save_pe_dump(image, target_dir, {}, region, folder_ver);
         std::scoped_lock lock(mutex_);
+        for (size_t i = 0; i < state_.versions.candidates.size(); ++i) {
+            if (state_.versions.candidates[i].region == region && state_.versions.entered[i].empty())
+                state_.versions.entered[i] = folder_ver;
+        }
         state_.saved = summary.pe_path.parent_path();
         state_.progress = 1.f;
         state_.message = "PE 镜像已导出：" + utf8(summary.pe_path.filename().wstring()) +

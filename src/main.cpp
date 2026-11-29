@@ -14,6 +14,7 @@
 #include <imgui_impl_dx11.h>
 #include <fstream>
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -36,7 +37,7 @@ struct WindowCompositionAttribData {
 };
 using SetWindowCompositionAttributeFn = BOOL(WINAPI*)(HWND, WindowCompositionAttribData*);
 
-void apply_window_backdrop(HWND window, bool acrylic) {
+void apply_window_backdrop(HWND window, bool acrylic, int preset_idx) {
     // Enable Win11 crisp rounded corners and dark mode framing when supported.
     constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
     constexpr DWORD kDwmwaWindowCornerPreference = 33;
@@ -54,8 +55,7 @@ void apply_window_backdrop(HWND window, bool acrylic) {
             if (acrylic) {
                 policy.state = ACCENT_ENABLE_ACRYLICBLURBEHIND;
                 policy.flags = 2;
-                // Subtle midnight sapphire-obsidian tint (AABBGGRR) beneath glass panels.
-                policy.gradient_color = 0x6616110Du;
+                policy.gradient_color = ud::theme::preset_at(preset_idx).acrylic_tint_abgr;
             } else {
                 policy.state = ACCENT_DISABLED;
             }
@@ -147,7 +147,7 @@ LRESULT WINAPI procedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam
             if (left) return HTLEFT; if (right) return HTRIGHT; if (top) return HTTOP; if (bottom) return HTBOTTOM;
         }
         const int toolbar_left = static_cast<int>((ud::theme::sidebar_width + 20) * scale);
-        if (point.y >= 12 * scale && point.y < 52 * scale && point.x >= toolbar_left && point.x < toolbar_left + 356 * scale) return HTCLIENT;
+        if (point.y >= 16 * scale && point.y < 60 * scale && point.x >= toolbar_left && point.x < toolbar_left + 360 * scale) return HTCLIENT;
         if (point.y < ud::theme::header_height * scale && point.x < area.right - 138 * scale) return HTCAPTION;
         return HTCLIENT;
     }
@@ -204,12 +204,19 @@ void save_backbuffer_png(const ud::fs::path& out_path) {
         const auto* src = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
         auto* dst = bgra.data() + static_cast<size_t>(y) * desc.Width * 4;
         for (UINT x = 0; x < desc.Width; ++x) {
-            // Composite premultiplied glass over a soft blurred desktop backdrop so translucency is visible in offline snapshots.
+            // Composite premultiplied glass over a realistic soft-blurred wallpaper backdrop so translucency is clear in offline snapshots.
             const float fx = static_cast<float>(x) / std::max(1u, desc.Width);
             const float fy = static_cast<float>(y) / std::max(1u, desc.Height);
-            const float bg_r = 22.f + 36.f * (1.f - fx) * (1.f - fy) + 28.f * fx * fy;
-            const float bg_g = 28.f + 44.f * fx * (1.f - fy) + 18.f * (1.f - fx);
-            const float bg_b = 46.f + 68.f * fx + 34.f * (1.f - fy);
+            const float d1 = (fx - 0.78f) * (fx - 0.78f) + (fy - 0.22f) * (fy - 0.22f);
+            const float d2 = (fx - 0.24f) * (fx - 0.24f) + (fy - 0.76f) * (fy - 0.76f);
+            const float d3 = (fx - 0.52f) * (fx - 0.52f) + (fy - 0.48f) * (fy - 0.48f);
+            const float orb1 = std::exp(-d1 * 7.5f);   // bright cool silver-white desktop highlight
+            const float orb2 = std::exp(-d2 * 6.5f);   // warm crimson-amber wallpaper accent
+            const float orb3 = std::exp(-d3 * 12.0f);  // mid-screen diagonal sheen
+            const float wave = 0.5f + 0.5f * std::sin((fx * 2.2f + fy * 1.4f) * 3.14159f);
+            const float bg_r = 26.f + 125.f * orb1 + 140.f * orb2 + 48.f * orb3 + 22.f * wave;
+            const float bg_g = 28.f + 132.f * orb1 + 42.f * orb2 + 52.f * orb3 + 24.f * wave;
+            const float bg_b = 34.f + 150.f * orb1 + 56.f * orb2 + 64.f * orb3 + 30.f * wave;
             const float a = src[x * 4 + 3] / 255.f;
             const float inv = 1.f - a;
             dst[x * 4 + 0] = static_cast<uint8_t>(std::clamp(src[x * 4 + 0] + bg_b * inv, 0.f, 255.f));
@@ -264,6 +271,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         ud::fs::path scan_path, open_path, output, snapshot_path;
         std::string region, version;
+        int glass_preset_override = -1;
         bool dma = false, dump_pe = false, help = false, latest = false;
         for (int i = 1; i < count; ++i) {
             const std::wstring arg = argv[i];
@@ -271,6 +279,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             else if (arg == L"--open" && i + 1 < count) open_path = argv[++i];
             else if (arg == L"--out" && i + 1 < count) output = argv[++i];
             else if (arg == L"--snapshot" && i + 1 < count) snapshot_path = argv[++i];
+            else if (arg == L"--glass-preset" && i + 1 < count) glass_preset_override = std::stoi(ud::utf8(argv[++i]));
             else if (arg == L"--region" && i + 1 < count) region = ud::utf8(argv[++i]);
             else if (arg == L"--version" && i + 1 < count) version = ud::utf8(argv[++i]);
             else if (arg == L"--dma") dma = true;
@@ -280,7 +289,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             else { LocalFree(argv); throw std::runtime_error("参数无效。使用 --scan <PE或采集目录> --out <导出位置>，--dump-pe --out <目录>，或 --open <文件> 打开界面"); }
         }
         LocalFree(argv);
-        if (help) { print("UnleashedDumperV2 --scan <PE|capture> --region CN|WORLD|NEXON --out <directory> [--version <name>]\nUnleashedDumperV2 --open <PE|report.json|result.json> [--region CN|WORLD|NEXON] [--version <name>] [--out <directory>]\nUnleashedDumperV2 --latest\nUnleashedDumperV2 --dma --region CN|WORLD|NEXON --out <directory> [--version <name>]\nUnleashedDumperV2 --dump-pe --out <directory>\n"); return 0; }
+        if (help) { print("UnleashedDumperV2 --scan <PE|capture> --region CN|WORLD|NEXON --out <directory> [--version <name>]\nUnleashedDumperV2 --open <PE|report.json|result.json> [--region CN|WORLD|NEXON] [--version <name>] [--out <directory>]\nUnleashedDumperV2 --latest\nUnleashedDumperV2 --dma --region CN|WORLD|NEXON --out <directory> [--version <name>]\nUnleashedDumperV2 --dump-pe --out <directory> [--region CN|WORLD|NEXON] [--version <name>]\n"); return 0; }
         if (!region.empty() && region != "CN" && region != "WORLD" && region != "NEXON") throw std::runtime_error("请选择 CN、WORLD 或 NEXON");
         if (region.empty() && !version.empty()) throw std::runtime_error("手填版本需要同时选择 --region CN、WORLD 或 NEXON");
         if (unsigned(!scan_path.empty()) + unsigned(!open_path.empty()) + unsigned(dma) + unsigned(dump_pe) + unsigned(latest) > 1)
@@ -295,13 +304,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         const auto runtime = ud::executable_dir();
         if (dump_pe) {
-            if (!region.empty() || !version.empty() || !snapshot_path.empty())
-                throw std::runtime_error("--dump-pe 不能与 --region、--version 或 --snapshot 混用");
+            if (!snapshot_path.empty())
+                throw std::runtime_error("--dump-pe 不能与 --snapshot 混用");
             if (output.empty()) throw std::runtime_error("PE 镜像导出需要 --out 指定输出目录");
             ud::DmaSession session(runtime);
             auto image = session.capture({}, {});
             ud::fs::create_directories(output);
-            const auto summary = ud::save_pe_dump(image, output);
+            ud::fs::path dest_dir = output;
+            std::string folder_ver;
+            if (!region.empty()) {
+                const std::string raw_ver = !version.empty() ? version : image.version;
+                folder_ver = ud::archive_version_folder(region, raw_ver);
+                dest_dir = ud::allocate_pe_dump_dir(output, region, folder_ver);
+            }
+            const auto summary = ud::save_pe_dump(image, dest_dir, {}, region, folder_ver);
             print(ud::utf8(summary.pe_path.wstring()) + "\n");
             print(ud::utf8(summary.coverage_path.wstring()) + "\n");
             return summary.code_complete ? 0 : 3;
@@ -328,7 +344,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         MONITORINFO monitor{sizeof(monitor)}; GetMonitorInfoW(MonitorFromPoint(POINT{0,0}, MONITOR_DEFAULTTOPRIMARY), &monitor);
         const int width = std::min(static_cast<int>(1280 * scale), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left - 32));
         const int height = std::min(static_cast<int>(820 * scale), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top - 32));
-        window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, klass.lpszClassName, L"Unleashed Dumper V2", WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, klass.lpszClassName, L"Unleashed Dumper", WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
             monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2, monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2,
             width, height, nullptr, nullptr, instance, nullptr);
         if (!window) throw std::runtime_error("无法建立程序窗口");
@@ -343,8 +359,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         int exit_code = 0;
         {
             ud::App app(runtime); current_app = &app;
+            if (glass_preset_override >= 0) {
+                app.set_glass_acrylic(true);
+                app.set_glass_preset(glass_preset_override, false);
+            }
             bool last_acrylic = app.view().glass_acrylic;
-            apply_window_backdrop(window, last_acrylic);
+            int last_preset = app.view().glass_preset;
+            apply_window_backdrop(window, last_acrylic, last_preset);
             if (!region.empty()) app.select_line(region == "CN" ? 0 : region == "WORLD" ? 1 : 2);
             app.set_version(version);
             if (!output.empty()) app.set_output(output);
@@ -363,8 +384,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                     if (message.message == WM_QUIT) finished = true;
                 }
                 if (finished) break;
-                const bool want_acrylic = app.view().glass_acrylic;
-                if (want_acrylic != last_acrylic) { last_acrylic = want_acrylic; apply_window_backdrop(window, last_acrylic); }
+                const auto cur_view = app.view();
+                if (cur_view.glass_acrylic != last_acrylic || cur_view.glass_preset != last_preset) {
+                    last_acrylic = cur_view.glass_acrylic;
+                    last_preset = cur_view.glass_preset;
+                    apply_window_backdrop(window, last_acrylic, last_preset);
+                }
                 if (close_after_task && !app.view().busy) { PostMessageW(window, WM_CLOSE, 0, 0); continue; }
                 if (IsIconic(window)) { Sleep(20); continue; }
                 if (resize_width && resize_height) {

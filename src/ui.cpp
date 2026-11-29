@@ -24,6 +24,36 @@ ID3D11ShaderResourceView* brand_logo{};
 Language language = Language::Chinese;
 std::unordered_map<ImGuiID, float> anim_hover;
 
+struct ActivePalette {
+    ImVec4 shell, header, sidebar, card, card_elevated, card_code, border, border_strong;
+};
+
+ActivePalette active_palette(const ViewState& state) {
+    const auto& p = preset_at(state.glass_preset);
+    if (!state.glass_acrylic) {
+        return {
+            shell_frosted,
+            header_frosted,
+            sidebar_frosted,
+            ImVec4(base_card_rgb.x, base_card_rgb.y, base_card_rgb.z, 0.90f),
+            ImVec4(base_elev_rgb.x, base_elev_rgb.y, base_elev_rgb.z, 0.94f),
+            ImVec4(base_code_rgb.x, base_code_rgb.y, base_code_rgb.z, 0.92f),
+            ImVec4(border_rgb.x, border_rgb.y, border_rgb.z, 0.14f),
+            ImVec4(border_rgb.x, border_rgb.y, border_rgb.z, 0.22f),
+        };
+    }
+    return {
+        ImVec4(base_shell_rgb.x, base_shell_rgb.y, base_shell_rgb.z, p.shell_a),
+        ImVec4(base_header_rgb.x, base_header_rgb.y, base_header_rgb.z, p.header_a),
+        ImVec4(base_sidebar_rgb.x, base_sidebar_rgb.y, base_sidebar_rgb.z, p.sidebar_a),
+        ImVec4(base_card_rgb.x, base_card_rgb.y, base_card_rgb.z, p.card_a),
+        ImVec4(base_elev_rgb.x, base_elev_rgb.y, base_elev_rgb.z, p.card_elevated_a),
+        ImVec4(base_code_rgb.x, base_code_rgb.y, base_code_rgb.z, p.code_a),
+        ImVec4(border_rgb.x, border_rgb.y, border_rgb.z, p.border_a),
+        ImVec4(border_rgb.x, border_rgb.y, border_rgb.z, p.border_strong_a),
+    };
+}
+
 const char* tr(const char* zh, const char* en) { return local_text(language, zh, en); }
 std::string diagnostic(const std::string& value) { return diagnostic_text(language, value); }
 
@@ -33,11 +63,11 @@ ImU32 col(const ImVec4& c, float alpha_mul = 1.f) {
 ImVec4 lerp_col(const ImVec4& a, const ImVec4& b, float t) {
     return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
 }
-float ease_step(float current, float target, float speed = 12.f) {
+float ease_step(float current, float target, float speed = 13.f) {
     const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.001f, 0.05f);
     return current + (target - current) * (1.f - std::exp(-dt * speed));
 }
-float animate_id(ImGuiID id, float target, float speed = 14.f) {
+float animate_id(ImGuiID id, float target, float speed = 15.f) {
     float& v = anim_hover[id];
     v = ease_step(v, target, speed);
     return v;
@@ -56,34 +86,55 @@ ImVec4 status_color(Status state) {
     switch (state) {
     case Status::Located: return emerald;
     case Status::Candidate: return amber;
-    case Status::Ambiguous: return coral;
+    case Status::Ambiguous: return accent;
     case Status::Missing: return muted;
     default: return muted;
     }
 }
 ImVec4 corroboration_color(CorroborationStatus status) {
     switch (status) {
-    case CorroborationStatus::VerifiedStatic: return cyan;
-    case CorroborationStatus::Conflict: return coral;
+    case CorroborationStatus::VerifiedStatic: return emerald;
+    case CorroborationStatus::Conflict: return accent;
     case CorroborationStatus::MissingSecondary: return amber;
     case CorroborationStatus::SingleSource: return text_soft;
     default: return muted;
     }
 }
 
-void heading(const char* label, float size = 16.f, const ImVec4& tint = text) {
-    ImGui::PushFont(bold, size);
-    ImGui::PushStyleColor(ImGuiCol_Text, tint);
-    ImGui::TextUnformatted(label);
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
+void draw_luminous_text(ImDrawList* draw, ImFont* font, float font_px, ImVec2 pos, const char* label, const ImVec4& tint = text,
+                        float alpha_mul = 1.f, bool glow = true, const char* text_end = nullptr) {
+    const float s = density;
+    pos.x = std::round(pos.x);
+    pos.y = std::round(pos.y);
+    // Crisp dark micro-shadow + soft luminous white highlight bloom for high contrast over acrylic glass
+    draw->AddText(font, font_px, ImVec2(pos.x, pos.y + 1.f * s), col(text_shadow, alpha_mul), label, text_end);
+    if (glow) {
+        const ImU32 g = col(ImVec4(tint.x, tint.y, tint.z, 0.16f), alpha_mul);
+        draw->AddText(font, font_px, ImVec2(pos.x - 0.8f * s, pos.y), g, label, text_end);
+        draw->AddText(font, font_px, ImVec2(pos.x + 0.8f * s, pos.y), g, label, text_end);
+        draw->AddText(font, font_px, ImVec2(pos.x, pos.y - 0.8f * s), g, label, text_end);
+        draw->AddText(font, font_px, ImVec2(pos.x, pos.y + 0.8f * s), g, label, text_end);
+    }
+    draw->AddText(font, font_px, pos, col(tint, alpha_mul), label, text_end);
+}
+
+// Optical vertical center inside [top, bottom] for Segoe UI + Microsoft YaHei merged font metrics
+float center_text_y(float top, float bottom, float text_h) {
+    return std::round(top + (bottom - top - text_h) * 0.5f - 0.5f * density);
+}
+
+void heading(const char* label, float size = 16.f, const ImVec4& tint = text, bool glow = true) {
+    const float s = density;
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const ImVec2 ts = bold->CalcTextSizeA(size * s, FLT_MAX, 0.f, label);
+    draw_luminous_text(ImGui::GetWindowDrawList(), bold, size * s, pos, label, tint, ImGui::GetStyle().Alpha, glow);
+    ImGui::Dummy(ts);
 }
 void hint(const std::string& label) {
     if (!label.empty() && (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible)))
         ImGui::SetTooltip("%s", label.c_str());
 }
 
-// Lumin / Neverlose-inspired rounded gradient fill via post-pass vertex tinting
 void add_rounded_gradient_v(ImDrawList* draw, ImVec2 a, ImVec2 b, ImU32 top_col, ImU32 bot_col, float rounding, ImDrawFlags flags = ImDrawFlags_RoundCornersAll) {
     const int v0 = draw->VtxBuffer.Size;
     draw->AddRectFilled(a, b, IM_COL32_WHITE, rounding, flags);
@@ -100,16 +151,14 @@ void add_rounded_gradient_v(ImDrawList* draw, ImVec2 a, ImVec2 b, ImU32 top_col,
     }
 }
 
-// Smooth GPU-interpolated radial glow (zero concentric ring banding)
 void add_radial_glow(ImDrawList* draw, ImVec2 center, float radius, const ImVec4& tint, float peak_alpha) {
     if (radius <= 1.f || peak_alpha <= 0.001f) return;
     constexpr int segs = 40;
     const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
-    const ImU32 c_center = col(tint, peak_alpha * 0.48f);
-    const ImU32 c_mid = col(tint, peak_alpha * 0.14f);
+    const ImU32 c_center = col(tint, peak_alpha * 0.44f);
+    const ImU32 c_mid = col(tint, peak_alpha * 0.12f);
     const ImU32 c_edge = col(tint, 0.f);
-    const float r_mid = radius * 0.45f;
-    // Inner fan: center -> r_mid (segs triangles), Outer ring: r_mid -> radius (segs quads = 2*segs triangles)
+    const float r_mid = radius * 0.46f;
     draw->PrimReserve(segs * 9, 1 + segs * 2);
     const ImDrawIdx idx_center = static_cast<ImDrawIdx>(draw->_VtxCurrentIdx);
     draw->PrimWriteVtx(center, uv, c_center);
@@ -137,16 +186,12 @@ void add_radial_glow(ImDrawList* draw, ImVec2 center, float radius, const ImVec4
     }
 }
 
-void draw_glass_panel(ImDrawList* draw, ImVec2 a, ImVec2 b, float rounding, const ImVec4& fill = card, const ImVec4& stroke = border, bool sheen = true, ImDrawFlags flags = ImDrawFlags_RoundCornersAll) {
+void draw_glass_panel(ImDrawList* draw, ImVec2 a, ImVec2 b, float rounding, const ImVec4& fill, const ImVec4& stroke, bool sheen = true, ImDrawFlags flags = ImDrawFlags_RoundCornersAll) {
     const float s = density;
-    // Soft outer glass elevation shadow
-    draw->AddRect(ImVec2(a.x - 1.f * s, a.y), ImVec2(b.x + 1.f * s, b.y + 2.f * s), IM_COL32(0, 0, 0, 56), rounding + 1.f * s, flags, 2.f * s);
-    // Translucent frosted core
+    draw->AddRect(ImVec2(a.x - 1.f * s, a.y), ImVec2(b.x + 1.f * s, b.y + 2.f * s), IM_COL32(0, 0, 0, 44), rounding + 1.f * s, flags, 2.f * s);
     draw->AddRectFilled(a, b, col(fill), rounding, flags);
     if (sheen) {
-        // Subtle top-down glass refraction sheen
         add_rounded_gradient_v(draw, a, b, col(glass_sheen_top), col(glass_sheen_bot), rounding, flags);
-        // 1px specular top-edge inner reflection
         const float inset = std::min(rounding, (b.x - a.x) * 0.25f);
         if (b.x - a.x > inset * 2.f + 4.f)
             draw->AddLine(ImVec2(a.x + inset, a.y + 1.f), ImVec2(b.x - inset, a.y + 1.f), col(specular_top), 1.f);
@@ -154,19 +199,19 @@ void draw_glass_panel(ImDrawList* draw, ImVec2 a, ImVec2 b, float rounding, cons
     draw->AddRect(a, b, col(stroke), rounding, flags, 1.f);
 }
 
-void draw_pill_badge(ImDrawList* draw, ImVec2 pos, const char* text_label, const ImVec4& tint, float font_px = 12.f, float* out_width = nullptr, float max_width = 0.f) {
+void draw_pill_badge(ImDrawList* draw, ImVec2 pos, const char* text_label, const ImVec4& tint, float font_px = 11.5f, float* out_width = nullptr, float max_width = 0.f) {
     const float s = density;
     const ImVec2 ts = bold->CalcTextSizeA(font_px * s, FLT_MAX, 0.f, text_label);
-    const float pad_x = 9.f * s, h = (font_px + 8.f) * s;
+    const float pad_x = 9.f * s, h = std::round((font_px + 9.f) * s);
     const float dot_space = 10.f * s;
-    float w = ts.x + pad_x * 2.f + dot_space;
+    float w = std::round(ts.x + pad_x * 2.f + dot_space);
     if (max_width > 0.f) w = std::min(w, max_width);
     const ImVec2 b(pos.x + w, pos.y + h);
     draw->PushClipRect(pos, b, true);
-    draw->AddRectFilled(pos, b, col(tint, 0.16f), h * 0.5f);
-    draw->AddRect(pos, b, col(tint, 0.42f), h * 0.5f, 0, 1.f);
-    draw->AddCircleFilled(ImVec2(pos.x + pad_x + 2.5f * s, pos.y + h * 0.5f), 2.8f * s, col(tint), 12);
-    draw->AddText(bold, font_px * s, ImVec2(pos.x + pad_x + dot_space, pos.y + (h - ts.y) * 0.5f), col(tint), text_label);
+    draw->AddRectFilled(pos, b, col(tint, 0.14f), h * 0.5f);
+    draw->AddRect(pos, b, col(tint, 0.44f), h * 0.5f, 0, 1.f);
+    draw->AddCircleFilled(ImVec2(std::round(pos.x + pad_x + 2.5f * s), std::round(pos.y + h * 0.5f)), 2.6f * s, col(tint), 12);
+    draw->AddText(bold, font_px * s, ImVec2(std::round(pos.x + pad_x + dot_space), center_text_y(pos.y, b.y, ts.y)), col(tint), text_label);
     draw->PopClipRect();
     if (out_width) *out_width = w;
 }
@@ -180,68 +225,90 @@ const char* visible_text_end(const char* text_begin) {
     return p;
 }
 
-bool glass_button(const char* label, ImVec2 size = {}, bool primary = false, bool subtle = false, const ImVec4* custom_tint = nullptr) {
+enum class ButtonStyle { Neutral, OutlineAccent, OutlineGreen, Primary };
+
+bool glass_button(const char* label, ImVec2 size, const ActivePalette& pal, ButtonStyle style = ButtonStyle::Neutral) {
     const float s = density;
     const char* visible_end = visible_text_end(label);
     const ImVec2 text_size = ImGui::CalcTextSize(label, visible_end);
     if (size.x > 0.f) size.x = std::max(size.x, text_size.x + 22.f * s);
     if (size.x == 0.f) size.x = text_size.x + 24.f * s;
-    if (size.y == 0.f) size.y = 32.f * s;
+    if (size.y == 0.f) size.y = 34.f * s;
 
     const ImGuiID id = ImGui::GetID(label);
     const bool clicked = ImGui::InvisibleButton(label, size);
     const bool hovered = ImGui::IsItemHovered();
     const bool held = ImGui::IsItemActive();
     const bool focused = ImGui::IsItemFocused();
-    const float t = animate_id(id, held ? 1.f : hovered ? 0.72f : 0.f, 16.f);
+    const float t = animate_id(id, held ? 1.f : hovered ? 0.80f : 0.f, 16.f);
 
     const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
     auto* draw = ImGui::GetWindowDrawList();
-    const float r = 8.f * s;
+    const float r = 11.f * s;
     const float sa = ImGui::GetStyle().Alpha;
 
-    if (primary) {
-        // Luminous UN crimson glass CTA with soft ambient bloom
-        const ImVec4 c_top = lerp_col(accent_bright, ImVec4(1.f, 0.28f, 0.46f, 1.f), t);
-        const ImVec4 c_bot = lerp_col(accent, accent_active, held ? 0.8f : 0.15f);
+    if (style == ButtonStyle::Primary) {
+        // Pure UN Crimson (#E41143 -> #A90A2E), crisp glass bevel, never pinkish
+        const ImVec4 c_top = lerp_col(accent, accent_hover, t);
+        const ImVec4 c_bot = lerp_col(accent_active, accent, held ? 0.1f : 0.35f * t);
         if (t > 0.02f && sa > 0.99f) {
-            draw->AddRect(ImVec2(a.x - 2.f * s, a.y - 2.f * s), ImVec2(b.x + 2.f * s, b.y + 2.f * s),
-                          col(accent_bright, 0.22f * t * sa), r + 2.f * s, 0, 3.f * s);
+            draw->AddRect(ImVec2(a.x - 1.5f * s, a.y - 1.5f * s), ImVec2(b.x + 1.5f * s, b.y + 1.5f * s),
+                          col(accent, 0.24f * t * sa), r + 2.f * s, 0, 2.5f * s);
         }
         add_rounded_gradient_v(draw, a, b, col(c_top, sa), col(c_bot, sa), r);
-        draw->AddLine(ImVec2(a.x + r, a.y + 1.f), ImVec2(b.x - r, a.y + 1.f), IM_COL32(255, 255, 255, static_cast<int>(76 * sa)), 1.f);
-        draw->AddRect(a, b, col(ImVec4(1.f, 0.45f, 0.58f, (0.50f + 0.35f * t) * sa)), r, 0, 1.f);
-    } else {
-        const ImVec4 base = subtle ? ImVec4(control.x, control.y, control.z, 0.24f) : control;
-        const ImVec4 target_bg = custom_tint ? ImVec4(custom_tint->x, custom_tint->y, custom_tint->z, 0.26f) : hover;
-        const ImVec4 bg = lerp_col(base, target_bg, t);
-        const ImVec4 brd = custom_tint
-            ? lerp_col(ImVec4(custom_tint->x, custom_tint->y, custom_tint->z, 0.36f), ImVec4(custom_tint->x, custom_tint->y, custom_tint->z, 0.72f), t)
-            : lerp_col(border, border_strong, t);
+        draw->AddLine(ImVec2(a.x + r, a.y + 1.f), ImVec2(b.x - r, a.y + 1.f), IM_COL32(255, 255, 255, static_cast<int>(58 * sa)), 1.f);
+        draw->AddRect(a, b, col(ImVec4(accent_hover.x, accent_hover.y, accent_hover.z, (0.65f + 0.30f * t) * sa)), r, 0, 1.1f);
+    } else if (style == ButtonStyle::OutlineAccent) {
+        // UN crimson wireframe -> fills with UN accent emphasis on hover/press
+        const ImVec4 base_bg(pal.card.x, pal.card.y, pal.card.z, pal.card.w * 0.72f);
+        const ImVec4 hov_bg(accent.x, accent.y, accent.z, held ? 0.38f : 0.24f);
+        const ImVec4 bg = lerp_col(base_bg, hov_bg, t);
+        const ImVec4 brd = lerp_col(ImVec4(accent.x, accent.y, accent.z, 0.72f), ImVec4(accent_hover.x, accent_hover.y, accent_hover.z, 0.98f), t);
         draw->AddRectFilled(a, b, col(bg, sa), r);
-        add_rounded_gradient_v(draw, a, b, IM_COL32(255, 255, 255, static_cast<int>((10 + 8 * t) * sa)), IM_COL32(0, 0, 0, static_cast<int>(14 * sa)), r);
-        draw->AddLine(ImVec2(a.x + r, a.y + 1.f), ImVec2(b.x - r, a.y + 1.f), IM_COL32(255, 255, 255, static_cast<int>((20 + 20 * t) * sa)), 1.f);
+        add_rounded_gradient_v(draw, a, b, IM_COL32(255, 255, 255, static_cast<int>((8 + 10 * t) * sa)), IM_COL32(0, 0, 0, static_cast<int>(12 * sa)), r);
+        draw->AddRect(a, b, col(focused ? focus : brd, sa), r, 0, 1.25f);
+    } else if (style == ButtonStyle::OutlineGreen) {
+        // Connected / success green wireframe
+        const ImVec4 base_bg(emerald.x, emerald.y, emerald.z, 0.08f);
+        const ImVec4 hov_bg(emerald.x, emerald.y, emerald.z, held ? 0.26f : 0.18f);
+        const ImVec4 bg = lerp_col(base_bg, hov_bg, t);
+        const ImVec4 brd = lerp_col(ImVec4(emerald.x, emerald.y, emerald.z, 0.74f), ImVec4(emerald.x, emerald.y, emerald.z, 0.98f), t);
+        draw->AddRectFilled(a, b, col(bg, sa), r);
+        add_rounded_gradient_v(draw, a, b, IM_COL32(255, 255, 255, static_cast<int>(10 * sa)), IM_COL32(0, 0, 0, static_cast<int>(10 * sa)), r);
+        draw->AddRect(a, b, col(brd, sa), r, 0, 1.25f);
+    } else {
+        // Cool monochrome charcoal glass wireframe, subtly picks up UN crimson rim on hover
+        const ImVec4 base_bg(pal.card.x, pal.card.y, pal.card.z, std::max(0.22f, pal.card.w * 0.85f));
+        const ImVec4 hov_bg(hover.x, hover.y, hover.z, 0.56f);
+        const ImVec4 bg = lerp_col(base_bg, hov_bg, t);
+        const ImVec4 brd = lerp_col(pal.border_strong, ImVec4(accent.x, accent.y, accent.z, 0.62f), t);
+        draw->AddRectFilled(a, b, col(bg, sa), r);
+        add_rounded_gradient_v(draw, a, b, IM_COL32(255, 255, 255, static_cast<int>((10 + 8 * t) * sa)), IM_COL32(0, 0, 0, static_cast<int>(12 * sa)), r);
+        draw->AddLine(ImVec2(a.x + r, a.y + 1.f), ImVec2(b.x - r, a.y + 1.f), IM_COL32(255, 255, 255, static_cast<int>((18 + 16 * t) * sa)), 1.f);
         draw->AddRect(a, b, col(focused ? focus : brd, sa), r, 0, 1.f);
     }
 
-    const ImVec4 label_col = primary ? ImVec4(1.f, 1.f, 1.f, 1.f)
-        : custom_tint ? lerp_col(*custom_tint, ImVec4(1.f, 1.f, 1.f, 1.f), 0.35f * t)
+    const ImVec4 label_col = style == ButtonStyle::Primary ? text
+        : style == ButtonStyle::OutlineGreen ? lerp_col(emerald, text, 0.35f * t)
+        : style == ButtonStyle::OutlineAccent ? text
         : lerp_col(text_soft, text, t);
-    const ImVec2 tp(std::max(a.x + 8.f * s, a.x + (b.x - a.x - text_size.x) * 0.5f), a.y + (b.y - a.y - text_size.y) * 0.5f);
+    const ImVec2 tp(std::round(std::max(a.x + 8.f * s, a.x + (b.x - a.x - text_size.x) * 0.5f)),
+                    center_text_y(a.y, b.y, text_size.y));
     draw->PushClipRect(ImVec2(a.x + 6.f * s, a.y), ImVec2(b.x - 6.f * s, b.y), true);
-    draw->AddText(tp, col(label_col, sa), label, visible_end);
+    draw_luminous_text(draw, ImGui::GetFont(), ImGui::GetFontSize(), tp, label, label_col, sa,
+                       style == ButtonStyle::Primary || t > 0.25f, visible_end);
     draw->PopClipRect();
     return clicked;
 }
 
-bool segmented_two(const char* id, const char* left_label, const char* right_label, bool right_active, float width, float height) {
+bool segmented_two(const char* id, const char* left_label, const char* right_label, bool right_active, float width, float height, const ActivePalette& pal) {
     const float s = density;
     ImGui::PushID(id);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     auto* draw = ImGui::GetWindowDrawList();
     const float r = height * 0.5f;
-    draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height), col(ImVec4(12.f / 255.f, 16.f / 255.f, 26.f / 255.f, 0.72f)), r);
-    draw->AddRect(pos, ImVec2(pos.x + width, pos.y + height), col(border), r, 0, 1.f);
+    draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height), col(ImVec4(base_shell_rgb.x, base_shell_rgb.y, base_shell_rgb.z, std::max(0.30f, pal.card.w))), r);
+    draw->AddRect(pos, ImVec2(pos.x + width, pos.y + height), col(pal.border_strong), r, 0, 1.f);
 
     static std::unordered_map<ImGuiID, float> slide_pos;
     const ImGuiID gid = ImGui::GetID("##seg_slide");
@@ -252,8 +319,7 @@ bool segmented_two(const char* id, const char* left_label, const char* right_lab
     const float pill_w = (width - pad * 2.f) * 0.5f;
     const ImVec2 p0(pos.x + pad + slide * pill_w, pos.y + pad);
     const ImVec2 p1(p0.x + pill_w, pos.y + height - pad);
-    add_rounded_gradient_v(draw, p0, p1, col(ImVec4(235.f / 255.f, 34.f / 255.f, 84.f / 255.f, 0.42f)),
-                           col(ImVec4(190.f / 255.f, 14.f / 255.f, 54.f / 255.f, 0.34f)), (height - pad * 2.f) * 0.5f);
+    add_rounded_gradient_v(draw, p0, p1, col(accent, 0.34f), col(accent_active, 0.28f), (height - pad * 2.f) * 0.5f);
     draw->AddRect(p0, p1, col(selected_border), (height - pad * 2.f) * 0.5f, 0, 1.f);
 
     bool toggled = false;
@@ -264,20 +330,29 @@ bool segmented_two(const char* id, const char* left_label, const char* right_lab
 
     const ImVec2 ls = ImGui::CalcTextSize(left_label);
     const ImVec2 rs = ImGui::CalcTextSize(right_label);
-    draw->AddText(ImVec2(pos.x + (width * 0.5f - ls.x) * 0.5f, pos.y + (height - ls.y) * 0.5f),
-                  col(lerp_col(text, muted, slide)), left_label);
-    draw->AddText(ImVec2(pos.x + width * 0.5f + (width * 0.5f - rs.x) * 0.5f, pos.y + (height - rs.y) * 0.5f),
-                  col(lerp_col(muted, text, slide)), right_label);
+    const float left_cx = pos.x + pad + pill_w * 0.5f;
+    const float right_cx = pos.x + pad + pill_w * 1.5f;
+    draw_luminous_text(draw, ImGui::GetFont(), ImGui::GetFontSize(),
+                       ImVec2(std::round(left_cx - ls.x * 0.5f), center_text_y(pos.y, pos.y + height, ls.y)),
+                       left_label, lerp_col(text, muted, slide), 1.f, slide < 0.5f);
+    draw_luminous_text(draw, ImGui::GetFont(), ImGui::GetFontSize(),
+                       ImVec2(std::round(right_cx - rs.x * 0.5f), center_text_y(pos.y, pos.y + height, rs.y)),
+                       right_label, lerp_col(muted, text, slide), 1.f, slide >= 0.5f);
     ImGui::PopID();
     return toggled;
 }
 
-fs::path choose_file(HWND window) {
+fs::path choose_file(HWND window, const fs::path& initial_dir = {}) {
     wchar_t filename[32768]{};
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog); dialog.hwndOwner = window; dialog.lpstrFile = filename; dialog.nMaxFile = static_cast<DWORD>(std::size(filename));
-    dialog.lpstrFilter = L"Dump / Capture / V2 Result\0*.exe;*.dll;*.bin;*.json\0All files\0*.*\0";
-    const auto title = wide(tr("打开 Dump 或保存结果", "Open Dump or saved result")); dialog.lpstrTitle = title.c_str();
+    dialog.lpstrFilter = L"Dump / Capture / Result\0*.exe;*.dll;*.bin;*.json\0All files\0*.*\0";
+    std::wstring init_dir_w;
+    if (!initial_dir.empty() && fs::exists(initial_dir)) {
+        init_dir_w = initial_dir.wstring();
+        dialog.lpstrInitialDir = init_dir_w.c_str();
+    }
+    const auto title = wide(tr("打开 PE Dump 或保存结果", "Open PE Dump or saved result")); dialog.lpstrTitle = title.c_str();
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     return GetOpenFileNameW(&dialog) ? fs::path(filename) : fs::path{};
 }
@@ -304,71 +379,56 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
-void chrome(App& app, const ViewState& state, HWND window, ImVec2 size) {
+void chrome(App& app, const ViewState& state, const ActivePalette& pal, HWND window, ImVec2 size) {
     auto* draw = ImGui::GetWindowDrawList();
     const auto origin = ImGui::GetWindowPos();
-    const float s = density, rail = sidebar_width * s, top = header_height * s, r = 12.f * s;
+    const float s = density, rail = sidebar_width * s, top = header_height * s, r = 18.f * s;
     const float now = static_cast<float>(ImGui::GetTime());
 
-    const ImVec4 sh = state.glass_acrylic ? shell_acrylic : shell_frosted;
-    const ImVec4 hd = state.glass_acrylic ? header_acrylic : header_frosted;
-    const ImVec4 sb = state.glass_acrylic ? sidebar_acrylic : sidebar_frosted;
+    // 1. Base translucent glass canvas
+    draw->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), col(pal.shell), r);
 
-    // 1. Base frosted window canvas
-    draw->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), col(sh), r);
-
-    // 2. Ambient Neverlose / Lumin background orbs (subtle breathing depth behind glass)
-    const float breathe = 0.88f + 0.12f * std::sin(now * 1.15f);
+    // 2. Subtle UN crimson ambient glow only (Stay Cool — zero multicolored blue/cyan orbs)
+    const float breathe = 0.88f + 0.12f * std::sin(now * 1.1f);
     draw->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
-    add_radial_glow(draw, ImVec2(origin.x + rail * 0.42f, origin.y + size.y * 0.14f), 220.f * s, accent, 0.24f * breathe);
-    add_radial_glow(draw, ImVec2(origin.x + rail * 0.50f, origin.y + size.y * 0.92f), 210.f * s, accent_bright, 0.20f * breathe);
-    add_radial_glow(draw, ImVec2(origin.x + size.x * 0.86f, origin.y + size.y * 0.18f), 320.f * s, sapphire, 0.18f);
-    add_radial_glow(draw, ImVec2(origin.x + size.x * 0.62f, origin.y + size.y * 0.88f), 260.f * s, cyan, 0.10f);
+    add_radial_glow(draw, ImVec2(origin.x + rail * 0.35f, origin.y + size.y * 0.10f), 200.f * s, accent, 0.16f * breathe);
+    add_radial_glow(draw, ImVec2(origin.x + rail * 0.45f, origin.y + size.y * 0.94f), 190.f * s, accent, 0.13f * breathe);
     draw->PopClipRect();
 
     // 3. Layered translucent header & left glass sidebar
-    draw->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + top), col(hd), r, ImDrawFlags_RoundCornersTop);
-    draw->AddRectFilled(ImVec2(origin.x, origin.y + top), ImVec2(origin.x + rail, origin.y + size.y), col(sb), r, ImDrawFlags_RoundCornersBottomLeft);
-    // Specular glass dividers
-    draw->AddLine(ImVec2(origin.x + rail, origin.y + top), ImVec2(origin.x + rail, origin.y + size.y - 1.f), col(border), 1.f);
-    draw->AddLine(ImVec2(origin.x + 1.f, origin.y + top), ImVec2(origin.x + size.x - 1.f, origin.y + top), col(border), 1.f);
+    draw->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + top), col(pal.header), r, ImDrawFlags_RoundCornersTop);
+    draw->AddRectFilled(ImVec2(origin.x, origin.y + top), ImVec2(origin.x + rail, origin.y + size.y), col(pal.sidebar), r, ImDrawFlags_RoundCornersBottomLeft);
+    draw->AddLine(ImVec2(origin.x + rail, origin.y + top), ImVec2(origin.x + rail, origin.y + size.y - 1.f), col(pal.border), 1.f);
+    draw->AddLine(ImVec2(origin.x + 1.f, origin.y + top), ImVec2(origin.x + size.x - 1.f, origin.y + top), col(pal.border), 1.f);
     draw->AddLine(ImVec2(origin.x + r, origin.y + 1.f), ImVec2(origin.x + size.x - r, origin.y + 1.f), col(specular_top), 1.f);
-    draw->AddRect(origin, ImVec2(origin.x + size.x - 1.f, origin.y + size.y - 1.f), col(border_strong), r, 0, 1.f);
+    draw->AddRect(origin, ImVec2(origin.x + size.x - 1.f, origin.y + size.y - 1.f), col(pal.border_strong), r, 0, 1.f);
 
-    // 4. Brand emblem + Bahnschrift title (per AGENTS.md brand spec)
-    const ImVec2 logo_c(origin.x + 38.f * s, origin.y + 32.f * s);
-    add_radial_glow(draw, logo_c, 34.f * s, accent, 0.30f);
-    draw->AddCircleFilled(logo_c, 22.f * s, col(ImVec4(255.f / 255.f, 255.f / 255.f, 255.f / 255.f, 0.05f)), 28);
-    draw->AddCircle(logo_c, 22.f * s, col(selected_border, 0.6f), 28, 1.f);
+    // 4. Consistent UN family brand mark: clean logo + dual-tone bold "UN" (crimson) + "LEASHED" (luminous white)
+    const float logo_sz = 42.f * s;
+    const ImVec2 logo_a(origin.x + 22.f * s, std::round(origin.y + (top - logo_sz) * 0.5f));
+    const ImVec2 logo_b(logo_a.x + logo_sz, logo_a.y + logo_sz);
+    add_radial_glow(draw, ImVec2(logo_a.x + logo_sz * 0.5f, logo_a.y + logo_sz * 0.5f), 34.f * s, accent, 0.22f);
     if (brand_logo) {
-        draw->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(brand_logo)),
-                       ImVec2(origin.x + 19.f * s, origin.y + 13.f * s), ImVec2(origin.x + 57.f * s, origin.y + 51.f * s));
+        draw->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(brand_logo)), logo_a, logo_b);
     }
-    draw->AddText(brand_font, 23.f * s, ImVec2(origin.x + 70.f * s, origin.y + 9.f * s), col(text), "Unleashed");
-    draw->AddText(bold, 12.5f * s, ImVec2(origin.x + 71.f * s, origin.y + 37.f * s), col(muted), "Dumper V2");
-    draw_pill_badge(draw, ImVec2(origin.x + 150.f * s, origin.y + 35.f * s), "4-LAYER", sapphire, 10.5f);
+    const float brand_px = 29.f * s;
+    const ImVec2 un_sz = brand_font->CalcTextSizeA(brand_px, FLT_MAX, 0.f, "UN");
+    const ImVec2 full_sz = brand_font->CalcTextSizeA(brand_px, FLT_MAX, 0.f, "UNLEASHED");
+    const float brand_x = std::round(logo_b.x + 12.f * s);
+    const float brand_y = std::round(origin.y + (top - full_sz.y) * 0.5f + 1.f * s);
+    draw_luminous_text(draw, brand_font, brand_px, ImVec2(brand_x, brand_y), "UN", accent, 1.f, true);
+    draw_luminous_text(draw, brand_font, brand_px, ImVec2(brand_x + un_sz.x, brand_y), "LEASHED", text, 1.f, true);
 
-    // 5. Top bar interactive glass pills (Language + Glass Backdrop)
-    ImGui::SetCursorPos(ImVec2(rail + 22.f * s, 16.f * s));
-    if (segmented_two("##lang_seg", "中文", "English", language == Language::English, 152.f * s, 32.f * s)) {
+    // 5. Top bar glass switches (Language + Glass Backdrop) — right redundant status pill removed
+    ImGui::SetCursorPos(ImVec2(rail + 22.f * s, (header_height - 32.f) * 0.5f * s));
+    if (segmented_two("##lang_seg", "中文", "English", language == Language::English, 152.f * s, 32.f * s, pal)) {
         app.set_language(language == Language::Chinese ? Language::English : Language::Chinese);
     }
-    ImGui::SetCursorPos(ImVec2(rail + 186.f * s, 16.f * s));
-    if (segmented_two("##glass_seg", tr("亚克力", "Acrylic"), tr("磨砂暗", "Frosted"), !state.glass_acrylic, 164.f * s, 32.f * s)) {
+    ImGui::SetCursorPos(ImVec2(rail + 186.f * s, (header_height - 32.f) * 0.5f * s));
+    if (segmented_two("##glass_seg", tr("亚克力", "Acrylic"), tr("磨砂暗", "Frosted"), !state.glass_acrylic, 164.f * s, 32.f * s, pal)) {
         app.set_glass_acrylic(!state.glass_acrylic);
     }
-    hint(tr("切换 Windows 亚克力实时玻璃模糊 / 深色磨砂玻璃", "Toggle live Windows Acrylic glass blur / deep frosted dark glass"));
-
-    // Right status indicator pill before window controls
-    if (size.x > 1060.f * s) {
-        const char* mode_pill = state.connected ? tr("DMA 在线", "DMA Live")
-            : state.can_scan ? tr("离线样本", "Offline PE")
-            : state.result ? tr("已载入结果", "Result Loaded") : tr("待选源", "Idle");
-        const ImVec4 mode_col = state.connected ? emerald : state.can_scan ? sapphire : state.result ? cyan : muted;
-        const ImVec2 ts = bold->CalcTextSizeA(11.5f * s, FLT_MAX, 0.f, mode_pill);
-        const float pw = ts.x + 28.f * s;
-        draw_pill_badge(draw, ImVec2(origin.x + size.x - 148.f * s - pw, origin.y + 22.f * s), mode_pill, mode_col, 11.5f);
-    }
+    hint(tr("切换通透亚克力毛玻璃 / 深色磨砂", "Toggle translucent Acrylic glass / deep frosted dark"));
 
     // 6. Custom Glass Window Controls (Minimize, Maximize/Restore, Close)
     const bool maximized = IsZoomed(window) != FALSE;
@@ -378,8 +438,9 @@ void chrome(App& app, const ViewState& state, HWND window, ImVec2 size) {
         maximized ? tr("还原窗口", "Restore window") : tr("最大化窗口", "Maximize window"),
         tr("关闭窗口 · Alt+F4", "Close window · Alt+F4")
     };
+    const float ctrl_y = (header_height - 32.f) * 0.5f * s;
     for (int i = 0; i < 3; ++i) {
-        ImGui::SetCursorPos(ImVec2(size.x - (130.f - i * 40.f) * s, 16.f * s));
+        ImGui::SetCursorPos(ImVec2(size.x - (132.f - i * 40.f) * s, ctrl_y));
         const ImGuiID cid = ImGui::GetID(ctrl_ids[i]);
         const bool clicked = ImGui::InvisibleButton(ctrl_ids[i], ImVec2(32.f * s, 32.f * s));
         const bool hov = ImGui::IsItemHovered();
@@ -387,18 +448,18 @@ void chrome(App& app, const ViewState& state, HWND window, ImVec2 size) {
         hint(ctrl_tips[i]);
         const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
         const ImVec2 c{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
-        const ImVec4 hover_bg = i == 2 ? ImVec4(accent.x, accent.y, accent.z, 0.85f * ht) : ImVec4(1.f, 1.f, 1.f, 0.11f * ht);
-        if (ht > 0.01f) draw->AddRectFilled(a, b, col(hover_bg), 8.f * s);
+        const ImVec4 hover_bg = i == 2 ? ImVec4(accent.x, accent.y, accent.z, 0.88f * ht) : ImVec4(1.f, 1.f, 1.f, 0.11f * ht);
+        if (ht > 0.01f) draw->AddRectFilled(a, b, col(hover_bg), 10.f * s);
         const ImU32 ic = col(i == 2 && ht > 0.3f ? ImVec4(1, 1, 1, 1) : lerp_col(text_soft, text, ht));
         if (i == 0) {
             draw->AddLine(ImVec2(c.x - 5.f * s, c.y), ImVec2(c.x + 5.f * s, c.y), ic, 1.5f * s);
         } else if (i == 1) {
             if (maximized) {
-                draw->AddRect(ImVec2(c.x - 3.f * s, c.y - 5.f * s), ImVec2(c.x + 5.f * s, c.y + 3.f * s), ic, 1.5f * s, 0, 1.4f * s);
-                draw->AddRectFilled(ImVec2(c.x - 5.f * s, c.y - 3.f * s), ImVec2(c.x + 3.f * s, c.y + 5.f * s), col(hd), 1.5f * s);
-                draw->AddRect(ImVec2(c.x - 5.f * s, c.y - 3.f * s), ImVec2(c.x + 3.f * s, c.y + 5.f * s), ic, 1.5f * s, 0, 1.4f * s);
+                draw->AddRect(ImVec2(c.x - 3.f * s, c.y - 5.f * s), ImVec2(c.x + 5.f * s, c.y + 3.f * s), ic, 2.f * s, 0, 1.4f * s);
+                draw->AddRectFilled(ImVec2(c.x - 5.f * s, c.y - 3.f * s), ImVec2(c.x + 3.f * s, c.y + 5.f * s), col(pal.header), 2.f * s);
+                draw->AddRect(ImVec2(c.x - 5.f * s, c.y - 3.f * s), ImVec2(c.x + 3.f * s, c.y + 5.f * s), ic, 2.f * s, 0, 1.4f * s);
             } else {
-                draw->AddRect(ImVec2(c.x - 4.5f * s, c.y - 4.5f * s), ImVec2(c.x + 4.5f * s, c.y + 4.5f * s), ic, 1.5f * s, 0, 1.4f * s);
+                draw->AddRect(ImVec2(c.x - 4.5f * s, c.y - 4.5f * s), ImVec2(c.x + 4.5f * s, c.y + 4.5f * s), ic, 2.f * s, 0, 1.4f * s);
             }
         } else {
             draw->AddLine(ImVec2(c.x - 4.5f * s, c.y - 4.5f * s), ImVec2(c.x + 4.5f * s, c.y + 4.5f * s), ic, 1.5f * s);
@@ -412,7 +473,7 @@ void chrome(App& app, const ViewState& state, HWND window, ImVec2 size) {
     }
 }
 
-bool region_card(const char* name, const char* tag, const std::string& version, bool selected, int id, bool compact) {
+bool region_card(const char* name, const char* tag, const std::string& version, bool selected, int id, bool compact, const ActivePalette& pal) {
     const float s = density;
     ImGui::PushID(id);
     const float h = (compact ? 48.f : 56.f) * s;
@@ -423,38 +484,45 @@ bool region_card(const char* name, const char* tag, const std::string& version, 
 
     const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
     auto* draw = ImGui::GetWindowDrawList();
-    const float r = 10.f * s;
+    const float r = 12.f * s;
 
     const float sa = ImGui::GetStyle().Alpha;
     const ImVec4 fill = selected
-        ? lerp_col(card_elevated, selected_fill, 0.55f)
-        : lerp_col(card, card_elevated, ht);
-    const ImVec4 brd = selected ? selected_border : lerp_col(border, border_strong, ht);
+        ? lerp_col(pal.card_elevated, selected_fill, 0.52f)
+        : lerp_col(pal.card, pal.card_elevated, ht);
+    const ImVec4 brd = selected ? selected_border : lerp_col(pal.border, pal.border_strong, ht);
     draw_glass_panel(draw, a, b, r, ImVec4(fill.x, fill.y, fill.z, fill.w * sa), ImVec4(brd.x, brd.y, brd.z, brd.w * sa), true);
 
     draw->PushClipRect(a, b, true);
     if (selected) {
-        // Luminous vertical crimson indicator pill
-        draw->AddRectFilled(ImVec2(a.x + 3.f * s, a.y + 10.f * s), ImVec2(a.x + 6.5f * s, b.y - 10.f * s), col(accent_bright, sa), 3.f * s);
-        add_radial_glow(draw, ImVec2(a.x + 10.f * s, (a.y + b.y) * 0.5f), 28.f * s, accent, 0.28f * sa);
+        draw->AddRectFilled(ImVec2(a.x + 3.5f * s, a.y + 11.f * s), ImVec2(a.x + 6.5f * s, b.y - 11.f * s), col(accent, sa), 3.f * s);
+        add_radial_glow(draw, ImVec2(a.x + 10.f * s, (a.y + b.y) * 0.5f), 26.f * s, accent, 0.24f * sa);
     }
 
-    draw->AddText(bold, 15.f * s, ImVec2(a.x + 16.f * s, a.y + (compact ? 6.f : 8.f) * s), col(selected ? text : lerp_col(text_soft, text, ht), sa), name);
-    const ImVec2 tag_sz = bold->CalcTextSizeA(10.5f * s, FLT_MAX, 0.f, tag);
-    const ImVec2 tag_pos(b.x - tag_sz.x - 14.f * s, a.y + (compact ? 8.f : 10.f) * s);
-    draw->AddRectFilled(ImVec2(tag_pos.x - 6.f * s, tag_pos.y - 2.f * s),
-                        ImVec2(tag_pos.x + tag_sz.x + 6.f * s, tag_pos.y + tag_sz.y + 2.f * s),
-                        col(selected ? accent : sapphire, (selected ? 0.22f : 0.12f) * sa), 5.f * s);
-    draw->AddText(bold, 10.5f * s, tag_pos, col(selected ? accent_bright : muted, sa), tag);
+    const float name_px = 15.5f * s, ver_px = 12.5f * s, line_gap = (compact ? 2.f : 4.f) * s;
+    const ImVec2 name_sz = bold->CalcTextSizeA(name_px, FLT_MAX, 0.f, name);
+    const ImVec2 ver_sz = mono->CalcTextSizeA(ver_px, FLT_MAX, 0.f, version.c_str());
+    const float block_top = center_text_y(a.y, b.y, name_sz.y + line_gap + ver_sz.y);
+    draw_luminous_text(draw, bold, name_px, ImVec2(a.x + 16.f * s, block_top), name, text, sa, selected || ht > 0.3f);
 
-    draw->AddText(mono, 12.5f * s, ImVec2(a.x + 16.f * s, a.y + (compact ? 26.f : 31.f) * s), col(selected ? text_soft : muted, sa), version.c_str());
+    const float tag_px = 10.5f * s;
+    const ImVec2 tag_sz = bold->CalcTextSizeA(tag_px, FLT_MAX, 0.f, tag);
+    const float tag_h = std::round(tag_sz.y + 6.f * s);
+    const float tag_w = std::round(tag_sz.x + 14.f * s);
+    const ImVec2 tag_box_a(b.x - tag_w - 10.f * s, std::round(block_top + (name_sz.y - tag_h) * 0.5f));
+    const ImVec2 tag_box_b(tag_box_a.x + tag_w, tag_box_a.y + tag_h);
+    draw->AddRectFilled(tag_box_a, tag_box_b, col(selected ? accent : border_rgb, (selected ? 0.28f : 0.11f) * sa), 6.f * s);
+    draw->AddText(bold, tag_px, ImVec2(std::round(tag_box_a.x + (tag_w - tag_sz.x) * 0.5f), center_text_y(tag_box_a.y, tag_box_b.y, tag_sz.y)),
+                  col(selected ? text : text_soft, sa), tag);
+
+    draw->AddText(mono, ver_px, ImVec2(a.x + 16.f * s, std::round(block_top + name_sz.y + line_gap)), col(selected ? text : muted, sa), version.c_str());
     draw->PopClipRect();
     hint(std::string(tr("选择线路：", "Select region: ")) + name);
     ImGui::PopID();
     return clicked;
 }
 
-void sidebar_view(App& app, const ViewState& state, HWND window, ImVec2 size) {
+void sidebar_view(App& app, const ViewState& state, const ActivePalette& pal, HWND window, ImVec2 size) {
     const float s = density;
     const bool compact = size.y < 760.f * s;
     const float inner_w = (sidebar_width - 32.f) * s;
@@ -462,15 +530,21 @@ void sidebar_view(App& app, const ViewState& state, HWND window, ImVec2 size) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.f * s, (compact ? 6.f : 8.f) * s));
     ImGui::SetCursorPos(ImVec2(16.f * s, (header_height + 16.f) * s));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-    ImGui::BeginChild("##sidebar_scroll", ImVec2(inner_w, size.y - (header_height + 122.f) * s), ImGuiChildFlags_None);
+    ImGui::BeginChild("##sidebar_scroll", ImVec2(inner_w, size.y - (header_height + 124.f) * s), ImGuiChildFlags_None);
     ImGui::BeginDisabled(state.busy);
 
     // Section 1: Region selector
-    ImGui::AlignTextToFramePadding();
-    heading(tr("线路选择", "Region"), 14.f, text_soft);
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x - 86.f * s);
-    if (glass_button(tr("获取最新##fetch", "Get latest##fetch"), ImVec2(86.f * s, 26.f * s), false, true, &sapphire))
-        app.fetch_version();
+    {
+        const float row_h = 26.f * s;
+        const ImVec2 row_pos = ImGui::GetCursorScreenPos();
+        const ImVec2 title_sz = bold->CalcTextSizeA(14.5f * s, FLT_MAX, 0.f, tr("线路选择", "Region"));
+        draw_luminous_text(ImGui::GetWindowDrawList(), bold, 14.5f * s,
+                           ImVec2(row_pos.x, center_text_y(row_pos.y, row_pos.y + row_h, title_sz.y)),
+                           tr("线路选择", "Region"), text, ImGui::GetStyle().Alpha, true);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - 86.f * s);
+        if (glass_button(tr("获取最新##fetch", "Get latest##fetch"), ImVec2(86.f * s, row_h), pal, ButtonStyle::OutlineAccent))
+            app.fetch_version();
+    }
     ImGui::Dummy(ImVec2(0, 2.f * s));
 
     const char* labels[]{"CN", "World", "Nexon"};
@@ -480,7 +554,7 @@ void sidebar_view(App& app, const ViewState& state, HWND window, ImVec2 size) {
         const auto candidate = line.variants.size() == 1 ? line.variants[0].version
             : line.variants.empty() ? tr("尚未获取候选", "Not fetched")
             : tr("多个候选 · 点选", "Multiple versions");
-        if (region_card(labels[i], tags[i], candidate, state.versions.selected == i, i, compact))
+        if (region_card(labels[i], tags[i], candidate, state.versions.selected == i, i, compact, pal))
             app.select_line(i);
     }
 
@@ -513,55 +587,58 @@ void sidebar_view(App& app, const ViewState& state, HWND window, ImVec2 size) {
         app.set_version(version);
     ImGui::EndDisabled();
 
-    // Section 3: Input Source & Native DMA PE Dump
+    // Section 3: Input Source & DMA PE Dump
     ImGui::Dummy(ImVec2(0, (compact ? 8.f : 12.f) * s));
-    heading(tr("样本与 DMA", "Source & DMA"), 14.f, text_soft);
+    heading(tr("样本与 DMA", "Source & DMA"), 14.5f, text);
     ImGui::Dummy(ImVec2(0, 2.f * s));
     const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-    if (glass_button(tr("打开文件##open", "Open file##open"), ImVec2(half, 34.f * s))) {
-        if (auto path = choose_file(window); !path.empty()) app.open(path);
+    if (glass_button(tr("打开文件##open", "Open file##open"), ImVec2(half, 34.f * s), pal, ButtonStyle::Neutral)) {
+        if (auto path = choose_file(window, state.output); !path.empty()) app.open(path);
     }
     ImGui::SameLine();
-    const ImVec4 dma_tint = state.connected ? emerald : sapphire;
-    if (glass_button(state.connected ? tr("断开 DMA##dma", "Disconnect##dma") : tr("连接 DMA##dma", "Connect DMA##dma"),
-                     ImVec2(half, 34.f * s), false, false, &dma_tint)) {
+    if (glass_button(state.connected ? tr("已连接 DMA##dma", "DMA Connected##dma") : tr("连接 DMA##dma", "Connect DMA##dma"),
+                     ImVec2(half, 34.f * s), pal, state.connected ? ButtonStyle::OutlineGreen : ButtonStyle::OutlineAccent)) {
         if (state.connected) app.disconnect(); else app.connect();
     }
+    hint(state.connected ? tr("DMA 已连接，点击断开", "DMA connected; click to disconnect") : tr("连接 FPGA DMA 读取目标进程", "Connect FPGA DMA to target process"));
 
-    // Native IDA-ready PE Dump button (replaces Trustings with scatter DMA + coverage.json!)
-    ImGui::BeginDisabled(!state.connected);
-    if (glass_button(tr("DMA 导出 IDA PE 镜像##dump_pe", "Dump IDA PE via DMA##dump_pe"), ImVec2(-FLT_MIN, 32.f * s), false, true, state.connected ? &cyan : nullptr)) {
-        if (auto dir = choose_folder(window); !dir.empty()) app.dump_pe(dir);
+    // One-click PE Dump directly into output\<YYYYMMDD>\<version>\ (requires selected region + connected DMA)
+    const bool can_dump_pe = state.connected && line >= 0;
+    ImGui::BeginDisabled(!can_dump_pe);
+    if (glass_button(tr("导出 PE 镜像##dump_pe", "Export PE Dump##dump_pe"), ImVec2(-FLT_MIN, 34.f * s), pal, ButtonStyle::OutlineAccent)) {
+        app.dump_pe();
     }
     ImGui::EndDisabled();
-    hint(tr("使用 1MiB Scatter DMA 批量采集内存布局 PE 并生成 coverage.json 缺页清单（比 Trustings 4KB 循环更快且无静默补零）",
-            "Fast 1MiB Scatter DMA memory-layout PE dump + coverage.json gap manifest (faster & safer than 4KB zero-padded dumps)"));
+    hint(!state.connected ? tr("请先连接 DMA 设备", "Connect DMA first")
+         : line < 0 ? tr("请先在上方选择 CN / World / Nexon 线路", "Select CN / World / Nexon region above first")
+         : tr("导出当前所选线路的 IDA PE 镜像至 output\\日期\\版本号\\", "Export IDA PE dump into output\\YYYYMMDD\\version\\"));
 
     // Source badge card
     {
         const ImVec2 p0 = ImGui::GetCursorScreenPos();
         const float box_h = 34.f * s;
         const ImVec2 p1(p0.x + ImGui::GetContentRegionAvail().x, p0.y + box_h);
-        draw_glass_panel(ImGui::GetWindowDrawList(), p0, p1, 8.f * s, card_code, border, false);
+        draw_glass_panel(ImGui::GetWindowDrawList(), p0, p1, 10.f * s, pal.card_code, pal.border, false);
         const std::string src_text = state.input_name.empty()
-            ? std::string(tr("尚未选择 PE Dump / 采集", "No PE Dump / Capture selected"))
+            ? std::string(tr("尚未选择 PE / DMA", "No PE / DMA selected"))
             : state.input_name;
         auto* sdraw = ImGui::GetWindowDrawList();
-        sdraw->PushClipRect(ImVec2(p0.x + 8.f * s, p0.y), ImVec2(p1.x - 8.f * s, p1.y), true);
-        sdraw->AddText(mono, 12.f * s, ImVec2(p0.x + 10.f * s, p0.y + 10.f * s),
-                       col(state.input_name.empty() ? muted : text_soft, ImGui::GetStyle().Alpha), src_text.c_str());
+        const ImVec2 src_sz = mono->CalcTextSizeA(12.5f * s, FLT_MAX, 0.f, src_text.c_str());
+        sdraw->PushClipRect(ImVec2(p0.x + 10.f * s, p0.y), ImVec2(p1.x - 10.f * s, p1.y), true);
+        sdraw->AddText(mono, 12.5f * s, ImVec2(p0.x + 12.f * s, center_text_y(p0.y, p1.y, src_sz.y)),
+                       col(state.input_name.empty() ? muted : text, ImGui::GetStyle().Alpha), src_text.c_str());
         sdraw->PopClipRect();
         ImGui::Dummy(ImVec2(0, box_h));
         hint(src_text);
     }
 
-    // Section 4: Local Archive
+    // Section 4: Local Archive Root
     ImGui::Dummy(ImVec2(0, (compact ? 6.f : 10.f) * s));
-    heading(tr("归档位置", "Archive Folder"), 14.f, text_soft);
+    heading(tr("归档位置", "Output Folder"), 14.5f, text);
     ImGui::Dummy(ImVec2(0, 2.f * s));
     auto folder = utf8(state.output.filename().wstring());
     if (folder.empty()) folder = utf8(state.output.wstring());
-    if (glass_button((tr("目录  ·  ", "Folder  ·  ") + folder + "###out_dir").c_str(), ImVec2(-FLT_MIN, 32.f * s))) {
+    if (glass_button((tr("目录  ·  ", "Folder  ·  ") + folder + "###out_dir").c_str(), ImVec2(-FLT_MIN, 34.f * s), pal, ButtonStyle::Neutral)) {
         if (auto path = choose_folder(window); !path.empty()) app.set_output(path);
     }
     hint(utf8(state.output.wstring()));
@@ -570,18 +647,24 @@ void sidebar_view(App& app, const ViewState& state, HWND window, ImVec2 size) {
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
-    // Persistent Status Line + Details Popover
-    ImGui::SetCursorPos(ImVec2(16.f * s, size.y - 100.f * s));
-    const ImVec4 dot_col = state.error ? coral : state.busy ? cyan : state.saved.empty() ? muted : emerald;
-    const auto status = state.error ? tr("出错 · 查看详情", "Error · see details")
-        : state.busy ? tr("正在分析…", "Working…")
+    // Persistent Status Line + Open Folder / Details
+    ImGui::SetCursorPos(ImVec2(16.f * s, size.y - 102.f * s));
+    const ImVec4 dot_col = state.error ? accent : state.busy ? text : state.saved.empty() ? muted : emerald;
+    const auto status = state.error ? tr("出错 · 查看详情", "Error · details")
+        : state.busy ? tr("处理中…", "Working…")
         : state.saved.empty() ? tr("就绪", "Ready")
         : tr("已保存到本地", "Saved locally");
     const ImVec2 sp = ImGui::GetCursorScreenPos();
     ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(sp.x + 5.f * s, sp.y + 8.f * s), 3.5f * s, col(dot_col), 12);
     ImGui::SetCursorPosX(30.f * s);
-    ImGui::TextColored(state.error ? coral : text_soft, "%s", status);
+    ImGui::TextColored(state.error ? accent : text_soft, "%s", status);
     hint(diagnostic(state.message));
+    if (!state.saved.empty() && !state.busy) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton(tr("打开目录", "Open")))
+            ShellExecuteW(window, L"open", state.saved.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        hint(utf8(state.saved.wstring()));
+    }
     if (state.error || state.busy || !state.message.empty()) {
         ImGui::SameLine();
         if (ImGui::SmallButton(tr("详情", "Details"))) ImGui::OpenPopup("##task_details_popup");
@@ -593,33 +676,40 @@ void sidebar_view(App& app, const ViewState& state, HWND window, ImVec2 size) {
         ImGui::EndPopup();
     }
 
-    // Primary Glowing CTA Button
-    ImGui::SetCursorPos(ImVec2(16.f * s, size.y - 72.f * s));
+    // Primary UN Crimson CTA Button
+    ImGui::SetCursorPos(ImVec2(16.f * s, size.y - 74.f * s));
     ImGui::BeginDisabled(!state.busy && (!state.can_scan || line < 0));
     if (glass_button(state.busy ? tr("取消当前任务##cta", "Cancel task##cta") : tr("开始分析##cta", "Analyze##cta"),
-                     ImVec2(inner_w, 42.f * s), true)) {
+                     ImVec2(inner_w, 42.f * s), pal, ButtonStyle::Primary)) {
         if (state.busy) app.cancel(); else app.run();
     }
     ImGui::EndDisabled();
-    ImGui::SetCursorPos(ImVec2(16.f * s, size.y - 25.f * s));
+    ImGui::SetCursorPos(ImVec2(16.f * s, size.y - 26.f * s));
     ImGui::TextColored(muted, "%s",
-        state.busy ? tr("可随时安全取消", "Cancellation is available")
+        state.busy ? tr("可随时安全取消", "Cancellation available")
         : line < 0 ? tr("请先在上方选择线路", "Select a region above")
         : tr("F5 分析  ·  Ctrl+O 打开", "F5 analyze  ·  Ctrl+O open"));
     ImGui::PopStyleVar();
 }
 
-void draw_kpi_card(ImDrawList* draw, ImVec2 a, ImVec2 b, const char* title, const std::string& value, const std::string& sub, const ImVec4& tint) {
+void draw_kpi_card(ImDrawList* draw, ImVec2 a, ImVec2 b, const char* title, const std::string& value, const std::string& sub,
+                   const ImVec4& value_tint, const ImVec4& bar_tint, const ActivePalette& pal) {
     const float s = density;
-    draw_glass_panel(draw, a, b, 10.f * s, card, ImVec4(tint.x, tint.y, tint.z, 0.24f), true);
-    // Subtle top accent bar
-    draw->AddRectFilled(ImVec2(a.x + 12.f * s, a.y + 1.f), ImVec2(a.x + 48.f * s, a.y + 3.5f * s), col(tint, 0.85f), 2.f * s);
-    draw->AddText(bold, 11.5f * s, ImVec2(a.x + 12.f * s, a.y + 9.f * s), col(muted), title);
-    draw->AddText(bold, 20.f * s, ImVec2(a.x + 12.f * s, a.y + 25.f * s), col(tint), value.c_str());
-    draw->AddText(regular, 11.5f * s, ImVec2(a.x + 12.f * s, b.y - 19.f * s), col(text_soft), sub.c_str());
+    draw_glass_panel(draw, a, b, 14.f * s, pal.card, pal.border_strong, true);
+    draw->AddRectFilled(ImVec2(a.x + 14.f * s, a.y + 1.f), ImVec2(a.x + 44.f * s, a.y + 3.2f * s), col(bar_tint, 0.90f), 2.f * s);
+    const float t_px = 11.5f * s, v_px = 22.f * s, s_px = 11.5f * s;
+    const ImVec2 t_sz = bold->CalcTextSizeA(t_px, FLT_MAX, 0.f, title);
+    const ImVec2 v_sz = bold->CalcTextSizeA(v_px, FLT_MAX, 0.f, value.c_str());
+    const ImVec2 s_sz = regular->CalcTextSizeA(s_px, FLT_MAX, 0.f, sub.c_str());
+    const float gap1 = 3.f * s, gap2 = 3.f * s;
+    const float y0 = center_text_y(a.y + 3.f * s, b.y, t_sz.y + gap1 + v_sz.y + gap2 + s_sz.y);
+    draw->AddText(bold, t_px, ImVec2(a.x + 14.f * s, y0), col(text_soft), title);
+    draw_luminous_text(draw, bold, v_px, ImVec2(a.x + 14.f * s, std::round(y0 + t_sz.y + gap1)), value.c_str(), value_tint, 1.f, true);
+    draw->AddText(regular, s_px, ImVec2(a.x + 14.f * s, std::round(y0 + t_sz.y + gap1 + v_sz.y + gap2)), col(muted), sub.c_str());
 }
 
-void result_rows(const Result& result, int& selected, const std::string& query_lower, int status_filter, bool by_checklist, std::string& copied_toast) {
+void result_rows(const Result& result, int& selected, const std::string& query_lower, int status_filter, bool by_checklist,
+                 std::string& copied_toast, const ActivePalette& pal) {
     const float s = density;
     auto matches_filter = [&](const Field& f) {
         if (f.hidden) return false;
@@ -684,8 +774,10 @@ void result_rows(const Result& result, int& selected, const std::string& query_l
                 const char* badge_txt = f.corroboration == CorroborationStatus::VerifiedStatic && has_val
                     ? (f.status == Status::Located ? tr("2x 定位", "2x Loc") : tr("2x 候选", "2x Cand"))
                     : field_status(f.status);
-                const ImVec4 badge_col = f.corroboration == CorroborationStatus::VerifiedStatic && has_val ? cyan : status_color(f.status);
-                draw_pill_badge(ImGui::GetWindowDrawList(), ImVec2(bp.x, bp.y + 1.f * s), badge_txt, badge_col, 10.5f, nullptr, 104.f * s);
+                const ImVec4 badge_col = status_color(f.status);
+                const float badge_h = std::round((10.5f + 9.f) * s);
+                const float badge_y = std::round(bp.y + (ImGui::GetTextLineHeight() - badge_h) * 0.5f);
+                draw_pill_badge(ImGui::GetWindowDrawList(), ImVec2(bp.x, badge_y), badge_txt, badge_col, 10.5f, nullptr, 104.f * s);
                 ImGui::PopID();
             }
             ImGui::EndTable();
@@ -716,7 +808,7 @@ void result_rows(const Result& result, int& selected, const std::string& query_l
     if (details > 0.f && selected >= 0 && static_cast<size_t>(selected) < result.fields.size()) {
         const ImVec2 dp0 = ImGui::GetCursorScreenPos();
         const ImVec2 dp1(dp0.x + ImGui::GetContentRegionAvail().x, dp0.y + details);
-        draw_glass_panel(ImGui::GetWindowDrawList(), dp0, dp1, 10.f * s, card_elevated, border_strong, true);
+        draw_glass_panel(ImGui::GetWindowDrawList(), dp0, dp1, 14.f * s, pal.card_elevated, pal.border_strong, true);
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
         ImGui::BeginChild("##field_inspector", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
@@ -735,7 +827,6 @@ void result_rows(const Result& result, int& selected, const std::string& query_l
             }
         }
 
-        // Badge row: Anchor layer + Corroboration + Tri-state Static/Offline/Live
         ImGui::Dummy(ImVec2(0, 2.f * s));
         const ImVec2 row_p = ImGui::GetCursorScreenPos();
         float x_off = 0.f, w_tmp = 0.f;
@@ -743,7 +834,7 @@ void result_rows(const Result& result, int& selected, const std::string& query_l
                         corroboration_key(f.corroboration).c_str(), corroboration_color(f.corroboration), 10.5f, &w_tmp);
         x_off += w_tmp + 6.f * s;
         const std::string layer_lbl = f.anchor_layer.empty() ? "unspecified" : f.anchor_layer;
-        draw_pill_badge(ImGui::GetWindowDrawList(), ImVec2(row_p.x + x_off, row_p.y), layer_lbl.c_str(), sapphire, 10.5f, &w_tmp);
+        draw_pill_badge(ImGui::GetWindowDrawList(), ImVec2(row_p.x + x_off, row_p.y), layer_lbl.c_str(), text_soft, 10.5f, &w_tmp);
         ImGui::Dummy(ImVec2(0, 22.f * s));
 
         ImGui::TextColored(muted, "Static / Offline / Live: %s / %s / %s",
@@ -756,7 +847,7 @@ void result_rows(const Result& result, int& selected, const std::string& query_l
                                hex(*f.previous).c_str(), hex(*f.value).c_str(), same ? "match" : "changed");
         }
         ImGui::TextWrapped("%s", diagnostic(f.note).c_str());
-        if (!f.consumer.empty()) ImGui::TextColored(sapphire, "UN: %s", f.consumer.c_str());
+        if (!f.consumer.empty()) ImGui::TextColored(text_soft, "UN: %s", f.consumer.c_str());
         if (!f.evidence.empty() && ImGui::TreeNode(tr("证据指令##ev", "Disassembly evidence##ev"))) {
             ImGui::PushFont(mono, 12.5f);
             for (const auto& e : f.evidence)
@@ -769,10 +860,10 @@ void result_rows(const Result& result, int& selected, const std::string& query_l
     }
 }
 
-void code_preview(const std::string& value, const char* id) {
+void code_preview(const std::string& value, const char* id, const ActivePalette& pal) {
     ImGui::PushFont(mono, 13.5f);
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, card_code);
-    ImGui::PushStyleColor(ImGuiCol_Border, border);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, pal.card_code);
+    ImGui::PushStyleColor(ImGuiCol_Border, pal.border);
     ImGui::InputTextMultiline(id, const_cast<char*>(value.c_str()), value.size() + 1, ImVec2(-FLT_MIN, -FLT_MIN), ImGuiInputTextFlags_ReadOnly);
     ImGui::PopStyleColor(2);
     ImGui::PopFont();
@@ -789,14 +880,14 @@ bool view_tab(const char* label, bool selected) {
     const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
     auto* draw = ImGui::GetWindowDrawList();
     if (selected || t > 0.02f) {
-        draw->AddRectFilled(a, b, col(selected ? selected_fill : ImVec4(1, 1, 1, 0.05f * t)), 7.f * s);
+        draw->AddRectFilled(a, b, col(selected ? selected_fill : ImVec4(1, 1, 1, 0.05f * t)), 9.f * s);
         if (selected) {
-            draw->AddRect(a, b, col(selected_border), 7.f * s, 0, 1.f);
-            draw->AddRectFilled(ImVec2(a.x + 10.f * s, b.y - 2.5f * s), ImVec2(b.x - 10.f * s, b.y - 0.5f * s), col(accent_bright), 2.f * s);
+            draw->AddRect(a, b, col(selected_border), 9.f * s, 0, 1.f);
+            draw->AddRectFilled(ImVec2(a.x + 12.f * s, b.y - 2.5f * s), ImVec2(b.x - 12.f * s, b.y - 0.5f * s), col(accent), 2.f * s);
         }
     }
-    draw->AddText(bold, 13.5f * s, ImVec2(a.x + (sz.x - ts.x) * 0.5f, a.y + (sz.y - ts.y) * 0.5f),
-                  col(selected ? text : lerp_col(muted, text_soft, t)), label);
+    draw_luminous_text(draw, bold, 13.5f * s, ImVec2(std::round(a.x + (sz.x - ts.x) * 0.5f), center_text_y(a.y, b.y, ts.y)),
+                       label, selected ? text : lerp_col(muted, text, t), 1.f, selected);
     return clicked;
 }
 } // namespace
@@ -833,18 +924,26 @@ void initialize_theme(float scale) {
     density = scale;
     auto& io = ImGui::GetIO(); io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard; io.IniFilename = nullptr;
     io.Fonts->Clear();
-    const auto font = [&](const char* path) {
-        auto* face = io.Fonts->AddFontFromFileTTF(path, 15.f);
+    ImFontConfig primary_cfg;
+    primary_cfg.OversampleH = 3;
+    primary_cfg.OversampleV = 2;
+    primary_cfg.PixelSnapH = false;
+    primary_cfg.RasterizerMultiply = 1.18f;
+    const auto font = [&](const char* path, const char* cjk_path, float px = 15.f) {
+        auto* face = io.Fonts->AddFontFromFileTTF(path, px, &primary_cfg);
         if (face) {
-            ImFontConfig merge; merge.MergeMode = true;
-            io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\msyh.ttc", 15.f, &merge, io.Fonts->GetGlyphRangesChineseFull());
+            ImFontConfig merge = primary_cfg;
+            merge.MergeMode = true;
+            merge.GlyphOffset.y = -1.2f;
+            const char* fallback = fs::exists(cjk_path) ? cjk_path : "C:\\Windows\\Fonts\\msyh.ttc";
+            io.Fonts->AddFontFromFileTTF(fallback, px, &merge, io.Fonts->GetGlyphRangesChineseFull());
         }
         return face;
     };
-    regular = font("C:\\Windows\\Fonts\\segoeui.ttf");
-    bold = font("C:\\Windows\\Fonts\\segoeuib.ttf");
-    mono = font("C:\\Windows\\Fonts\\consola.ttf");
-    brand_font = font("C:\\Windows\\Fonts\\bahnschrift.ttf");
+    regular = font("C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\msyh.ttc", 15.f);
+    bold = font("C:\\Windows\\Fonts\\segoeuib.ttf", "C:\\Windows\\Fonts\\msyhbd.ttc", 15.f);
+    mono = font("C:\\Windows\\Fonts\\consola.ttf", "C:\\Windows\\Fonts\\msyh.ttc", 15.f);
+    brand_font = font("C:\\Windows\\Fonts\\segoeuib.ttf", "C:\\Windows\\Fonts\\msyhbd.ttc", 22.f);
     if (!regular) regular = io.Fonts->AddFontDefault();
     if (!bold) bold = regular;
     if (!mono) mono = regular;
@@ -853,37 +952,40 @@ void initialize_theme(float scale) {
 
     ImGui::StyleColorsDark();
     auto& style = ImGui::GetStyle();
-    style.WindowRounding = 0.f; style.ChildRounding = 10.f; style.FrameRounding = 7.f;
-    style.PopupRounding = 10.f; style.ScrollbarRounding = 8.f; style.GrabRounding = 6.f; style.TabRounding = 7.f;
-    style.WindowPadding = ImVec2(14, 12); style.FramePadding = ImVec2(10, 7);
+    style.WindowRounding = 0.f; style.ChildRounding = 14.f; style.FrameRounding = 10.f;
+    style.PopupRounding = 12.f; style.ScrollbarRounding = 8.f; style.GrabRounding = 8.f; style.TabRounding = 10.f;
+    style.WindowPadding = ImVec2(14, 12); style.FramePadding = ImVec2(11, 7);
     style.ItemSpacing = ImVec2(8, 7); style.CellPadding = ImVec2(8, 5);
     style.WindowBorderSize = 0.f; style.ChildBorderSize = 0.f; style.FrameBorderSize = 1.f; style.PopupBorderSize = 1.f;
-    style.ScrollbarSize = 8.f;
+    style.ScrollbarSize = 7.f;
 
     auto& c = style.Colors;
     c[ImGuiCol_WindowBg] = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_PopupBg] = ImVec4(14.f / 255.f, 18.f / 255.f, 29.f / 255.f, 0.96f);
-    c[ImGuiCol_Text] = text; c[ImGuiCol_TextDisabled] = muted; c[ImGuiCol_Border] = border;
-    c[ImGuiCol_FrameBg] = card_code; c[ImGuiCol_FrameBgHovered] = hover; c[ImGuiCol_FrameBgActive] = active_bg;
+    c[ImGuiCol_PopupBg] = ImVec4(15.f / 255.f, 16.f / 255.f, 20.f / 255.f, 0.96f);
+    c[ImGuiCol_Text] = text; c[ImGuiCol_TextDisabled] = muted;
+    c[ImGuiCol_Border] = ImVec4(border_rgb.x, border_rgb.y, border_rgb.z, 0.16f);
+    c[ImGuiCol_FrameBg] = ImVec4(base_code_rgb.x, base_code_rgb.y, base_code_rgb.z, 0.52f);
+    c[ImGuiCol_FrameBgHovered] = hover; c[ImGuiCol_FrameBgActive] = active_bg;
     c[ImGuiCol_Button] = control; c[ImGuiCol_ButtonHovered] = hover; c[ImGuiCol_ButtonActive] = selected_fill;
-    c[ImGuiCol_Header] = ImVec4(30.f / 255.f, 38.f / 255.f, 58.f / 255.f, 0.54f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(44.f / 255.f, 54.f / 255.f, 80.f / 255.f, 0.72f);
+    c[ImGuiCol_Header] = ImVec4(26.f / 255.f, 28.f / 255.f, 34.f / 255.f, 0.44f);
+    c[ImGuiCol_HeaderHovered] = ImVec4(38.f / 255.f, 40.f / 255.f, 48.f / 255.f, 0.62f);
     c[ImGuiCol_HeaderActive] = selected_fill;
     c[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_TableRowBgAlt] = ImVec4(1.f, 1.f, 1.f, 0.024f);
+    c[ImGuiCol_TableRowBgAlt] = ImVec4(1.f, 1.f, 1.f, 0.022f);
     c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(180.f / 255.f, 200.f / 255.f, 240.f / 255.f, 0.20f);
-    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(180.f / 255.f, 200.f / 255.f, 240.f / 255.f, 0.36f);
+    c[ImGuiCol_ScrollbarGrab] = ImVec4(1.f, 1.f, 1.f, 0.18f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.f, 1.f, 1.f, 0.34f);
     c[ImGuiCol_ScrollbarGrabActive] = accent;
-    c[ImGuiCol_CheckMark] = accent_bright; c[ImGuiCol_SliderGrab] = accent_bright; c[ImGuiCol_NavCursor] = focus;
-    c[ImGuiCol_TextSelectedBg] = ImVec4(228.f / 255.f, 17.f / 255.f, 67.f / 255.f, 0.42f);
+    c[ImGuiCol_CheckMark] = accent; c[ImGuiCol_SliderGrab] = accent; c[ImGuiCol_NavCursor] = focus;
+    c[ImGuiCol_TextSelectedBg] = ImVec4(accent.x, accent.y, accent.z, 0.38f);
 
     style.ScaleAllSizes(scale); style.FontSizeBase = 15.f; style.FontScaleDpi = scale;
 }
 
 void draw_ui(App& app, void* handle) {
     const auto state = app.view();
+    const auto pal = active_palette(state);
     const auto window = static_cast<HWND>(handle);
     const float s = density;
     language = state.language;
@@ -898,16 +1000,16 @@ void draw_ui(App& app, void* handle) {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
     ImGui::PopStyleVar();
 
-    chrome(app, state, window, size);
+    chrome(app, state, pal, window, size);
 
     if (!state.busy && !ImGui::GetIO().WantTextInput && !ImGui::GetIO().WantCaptureKeyboard && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
         if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O)) {
-            if (auto path = choose_file(window); !path.empty()) app.open(path);
+            if (auto path = choose_file(window, state.output); !path.empty()) app.open(path);
         }
         if (ImGui::IsKeyPressed(ImGuiKey_F5)) app.run();
     }
 
-    sidebar_view(app, state, window, size);
+    sidebar_view(app, state, pal, window, size);
 
     static const Result* last{};
     static int selected = -1, view = 0, status_filter = 0;
@@ -930,14 +1032,10 @@ void draw_ui(App& app, void* handle) {
     const float width = size.x - x - 20.f * s;
     auto* draw = ImGui::GetWindowDrawList();
 
-    // Top Workspace Title & KPI Strip
+    // Workspace Header & KPI Strip (clean, no redundant subtext or banners)
     ImGui::SetCursorPos(ImVec2(x, (header_height + 16.f) * s));
     if (result) {
         heading((result->region + "   /   " + result_version(*result)).c_str(), 20.f, text);
-        ImGui::SameLine();
-        const ImVec2 live_p = ImGui::GetCursorScreenPos();
-        draw_pill_badge(draw, ImVec2(live_p.x + 8.f * s, live_p.y + 2.f * s),
-                        tr("实机活体验证：外部探针/暂缓", "Live Probe: Deferred / External"), amber, 11.f);
 
         const size_t methods = static_cast<size_t>(std::count_if(result->recipes.begin(), result->recipes.end(),
             [](const Recipe& recipe) { return (recipe.status == Status::Located || recipe.status == Status::Candidate) && !recipe.body.empty(); }));
@@ -946,116 +1044,99 @@ void draw_ui(App& app, void* handle) {
         const size_t candidates = result->candidate_count();
         const uint64_t missing_code = result->code_total > result->code_valid ? result->code_total - result->code_valid : 0;
 
-        // 4 Floating Glass KPI Cards
-        const float kpi_y = origin.y + (header_height + 50.f) * s;
+        const float kpi_y = origin.y + (header_height + 48.f) * s;
         const float kpi_h = 74.f * s, kpi_gap = 12.f * s;
         const float kpi_w = (width - kpi_gap * 3.f) * 0.25f;
         draw_kpi_card(draw, ImVec2(origin.x + x, kpi_y), ImVec2(origin.x + x + kpi_w, kpi_y + kpi_h),
                       tr("已定位字段", "LOCATED"), std::to_string(result->located_count()),
-                      tr("可直接导出常量", "Export-ready offsets"), emerald);
+                      tr("可导出常量", "Export-ready"), emerald, emerald, pal);
         draw_kpi_card(draw, ImVec2(origin.x + x + (kpi_w + kpi_gap), kpi_y), ImVec2(origin.x + x + kpi_w * 2.f + kpi_gap, kpi_y + kpi_h),
                       tr("静态候选", "CANDIDATES"), std::to_string(candidates),
-                      tr("含射线/技能待实机", "Awaiting live / full cov"), amber);
+                      tr("待实机核对", "Pending live check"), text, amber, pal);
         draw_kpi_card(draw, ImVec2(origin.x + x + (kpi_w + kpi_gap) * 2.f, kpi_y), ImVec2(origin.x + x + kpi_w * 3.f + kpi_gap * 2.f, kpi_y + kpi_h),
                       tr("双源交叉佐证", "CORROBORATED"), std::to_string(verified_static),
-                      tr("4层锚点互证通过", "Verified static anchors"), cyan);
+                      tr("静态互证通过", "Verified static"), text, accent, pal);
         draw_kpi_card(draw, ImVec2(origin.x + x + (kpi_w + kpi_gap) * 3.f, kpi_y), ImVec2(origin.x + x + width, kpi_y + kpi_h),
                       tr("代码与配方", "COVERAGE"),
                       missing_code == 0 && result->code_total ? "100%" : (std::to_string(missing_code) + "B gap"),
                       std::to_string(methods) + "/" + std::to_string(result->recipes.size()) + tr(" 解码配方", " recipes"),
-                      missing_code == 0 && result->code_total ? sapphire : coral);
+                      missing_code == 0 && result->code_total ? text : accent,
+                      missing_code == 0 && result->code_total ? text_soft : accent, pal);
     } else {
-        heading(tr("分析工作台", "Analysis Workspace"), 20.f, text);
-        ImGui::SetCursorPosX(x);
-        ImGui::TextColored(muted, "%s", tr("4 层原生锚点提取 · UniCore 射线 7 组 · 弹药/换弹契约 · 高速 Scatter DMA PE 采集",
-                                           "4-layer native anchor engine · UniCore 7-group raycast · Skill/Ammo contracts · Fast Scatter DMA PE Dump"));
+        heading(tr("工作台", "Workspace"), 20.f, text);
     }
 
-    // Animated Glass Progress Bar when Busy
+    // Animated Progress Bar when Busy (UN Crimson)
     if (state.busy) {
-        const float py = origin.y + (result ? (header_height + 130.f) : (header_height + 68.f)) * s;
-        const ImVec2 p0(origin.x + x, py), p1(origin.x + x + width, py + 4.f * s);
+        const float py = origin.y + (result ? (header_height + 128.f) : (header_height + 50.f)) * s;
+        const ImVec2 p0(origin.x + x, py), p1(origin.x + x + width, py + 3.5f * s);
         draw->AddRectFilled(p0, p1, col(ImVec4(1, 1, 1, 0.08f)), 2.f * s);
         const float fill_w = width * std::clamp(state.progress, 0.04f, 1.f);
-        add_rounded_gradient_v(draw, p0, ImVec2(p0.x + fill_w, p1.y), col(accent_bright), col(sapphire), 2.f * s);
+        add_rounded_gradient_v(draw, p0, ImVec2(p0.x + fill_w, p1.y), col(accent_hover), col(accent), 2.f * s);
     }
 
-    const float body_y = (result ? (header_height + 138.f) : (header_height + 84.f)) * s;
-    const float body_h = size.y - body_y - (result ? 62.f : 24.f) * s;
+    const float body_y = (result ? (header_height + 136.f) : (header_height + 58.f)) * s;
+    const float body_h = size.y - body_y - (result ? 62.f : 22.f) * s;
     ImGui::SetCursorPos(ImVec2(x, body_y));
 
     if (!result) {
-        // Frosted Glass Hero Welcome State
+        // Minimal, Stay Cool workflow panel — concise steps only, zero duplicate buttons or verbose spec cards
         const ImVec2 hp0(origin.x + x, origin.y + body_y);
         const ImVec2 hp1(hp0.x + width, hp0.y + body_h);
-        draw_glass_panel(draw, hp0, hp1, 14.f * s, card, border_strong, true);
+        draw_glass_panel(draw, hp0, hp1, 16.f * s, pal.card, pal.border_strong, true);
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
         ImGui::BeginChild("##welcome_hero", ImVec2(width, body_h));
-        const float top_pad = std::max(28.f * s, body_h * 0.14f);
-        ImGui::SetCursorPos(ImVec2(32.f * s, top_pad));
-        heading(state.busy ? tr("正在执行分析…", "Analysis in progress…") : tr("准备就绪 · 玻璃态单机分析台", "Ready · Standalone Glass Workspace"), 24.f, text);
-        ImGui::SetCursorPosX(32.f * s);
-        ImGui::PushTextWrapPos(width - 64.f * s);
-        ImGui::TextColored(text_soft, "%s", tr("在左侧选择 CN / World / Nexon 线路，打开离线 PE Dump / 采集目录，或连接 DMA 实时采集并一键导出 IDA 内存布局镜像。",
-                                               "Select CN / World / Nexon on the left, open an offline PE Dump or capture folder, or connect live DMA to scan or export an IDA-ready PE dump."));
-        ImGui::PopTextWrapPos();
+        const float pad_x = 38.f * s;
+        const float start_y = std::max(36.f * s, body_h * 0.14f);
+        ImGui::SetCursorPos(ImVec2(pad_x, start_y));
+        heading(state.busy ? tr("正在执行任务…", "Task in progress…") : tr("使用流程", "Workflow"), 22.f, text);
 
-        // Quick Action Buttons inside Hero
-        ImGui::Dummy(ImVec2(0, 14.f * s));
-        ImGui::SetCursorPosX(32.f * s);
-        ImGui::BeginDisabled(state.busy);
-        if (glass_button(tr("打开 PE Dump / 结果##hero_open", "Open PE Dump / Result##hero_open"), ImVec2(190.f * s, 38.f * s), true)) {
-            if (auto path = choose_file(window); !path.empty()) app.open(path);
-        }
-        ImGui::SameLine(0, 12.f * s);
-        if (glass_button(state.connected ? tr("断开 DMA##hero_dma", "Disconnect DMA##hero_dma") : tr("连接 DMA 设备##hero_dma", "Connect DMA##hero_dma"),
-                         ImVec2(160.f * s, 38.f * s), false, false, &sapphire)) {
-            if (state.connected) app.disconnect(); else app.connect();
-        }
-        ImGui::EndDisabled();
+        const struct { const char* num; const char* title; const char* desc; } steps[4]{
+            {"01", tr("获取最新并选择线路", "Fetch & Select Region"),
+             tr("在左侧点击「获取最新」，手动点选当前对应的 CN / World / Nexon 线路。",
+                "Click Get latest on the left and select the active CN / World / Nexon region.")},
+            {"02", tr("连接 DMA 或打开本地 PE", "Connect DMA or Open PE"),
+             tr("点击「连接 DMA」（连上后转为绿框），或点击「打开文件」载入已有镜像。",
+                "Click Connect DMA (turns green when connected), or open a local PE dump.")},
+            {"03", tr("导出 PE 镜像或开始分析", "Export PE or Analyze"),
+             tr("一键导出 IDA PE 镜像，或直接点击底部「开始分析」提取全部偏移与解码配方。",
+                "Export an IDA-ready PE dump or click Analyze to extract offsets and recipes.")},
+            {"04", tr("按日期与版本自动归档", "Structured Local Archive"),
+             tr("PE 镜像与分析结果统一保存至 output\\日期\\版本号\\，不覆盖旧记录。",
+                "PE dumps and analysis bundles are archived under output\\YYYYMMDD\\version\\.")}
+        };
 
-        // 3 Glass Feature Capability Cards
-        const float card_y = ImGui::GetCursorScreenPos().y + 26.f * s;
-        const float avail_w = width - 64.f * s;
-        if (hp1.y - card_y > 120.f * s && avail_w > 460.f * s) {
-            const float cg = 14.f * s;
-            const float cw = (avail_w - cg * 2.f) / 3.f;
-            const float ch = std::min(118.f * s, hp1.y - card_y - 24.f * s);
-            const struct { const char* title; const char* body; ImVec4 tint; } cards[3]{
-                { tr("4 层锚点与双源互证", "4-Layer Native Anchors"),
-                  tr("字节 / 调用拓扑 / Capstone 语义骨架 / 交叉佐证，缺失或冲突诚实拒填，永不回填旧基线。",
-                     "Bytes, call topology, Capstone skeletons & cross-source checks. Never backfills stale baselines."), cyan },
-                { tr("射线 7 组 + 弹药新链路", "Raycast 7-Group + Ammo"),
-                  tr("已回灌 UN-R01 预设哈希键与三服回调候选、2026-11-29 +0x48→+0x60/+0x50 选择器与 +0x1928 浮点表。",
-                     "Includes UN-R01 preset keys, World/Nexon aux callbacks, +0x48->+0x60/+0x50 selector & +0x1928 float table."), accent_bright },
-                { tr("高速 Scatter PE 导出", "Scatter DMA PE Export"),
-                  tr("1MiB 批量 Scatter 读取 + 身份稳定性校验 + coverage.json 缺页清单，替代 4KB 静默补零工具。",
-                     "1MiB batched scatter DMA + identity guard + coverage.json gap manifest, outperforming 4KB dumpers."), emerald }
-            };
-            for (int i = 0; i < 3; ++i) {
-                const ImVec2 ca(hp0.x + 32.f * s + i * (cw + cg), card_y);
-                const ImVec2 cb(ca.x + cw, ca.y + ch);
-                draw_glass_panel(draw, ca, cb, 11.f * s, card_elevated, ImVec4(cards[i].tint.x, cards[i].tint.y, cards[i].tint.z, 0.25f), true);
-                draw->PushClipRect(ImVec2(ca.x + 4.f * s, ca.y + 4.f * s), ImVec2(cb.x - 4.f * s, cb.y - 4.f * s), true);
-                draw->AddCircleFilled(ImVec2(ca.x + 18.f * s, ca.y + 20.f * s), 4.f * s, col(cards[i].tint), 14);
-                draw->AddText(bold, 14.f * s, ImVec2(ca.x + 30.f * s, ca.y + 12.f * s), col(text), cards[i].title);
-                draw->AddText(regular, 12.5f * s, ImVec2(ca.x + 16.f * s, ca.y + 40.f * s), col(muted),
-                              cards[i].body, nullptr, cw - 32.f * s);
-                draw->PopClipRect();
-            }
-            const float strip_y = card_y + ch + 18.f * s;
-            if (hp1.y - strip_y > 54.f * s) {
-                const ImVec2 sa(hp0.x + 32.f * s, strip_y);
-                const ImVec2 sb(hp0.x + 32.f * s + avail_w, strip_y + 42.f * s);
-                draw_glass_panel(draw, sa, sb, 10.f * s, card_code, border, false);
-                const char* note = tr("三服独立提取：CN (NetEase) · World (US/EU/KR) · Nexon (KR)    |    只读活体探针：外部独立执行，离线扫描不伪造实机验收",
-                                      "Isolated region rules: CN (NetEase) · World (US/EU/KR) · Nexon (KR)    |    Live read-only probes: external / deferred");
-                draw->PushClipRect(ImVec2(sa.x + 8.f * s, sa.y), ImVec2(sb.x - 8.f * s, sb.y), true);
-                draw->AddText(regular, 12.f * s, ImVec2(sa.x + 14.f * s, sa.y + 13.f * s), col(muted), note);
-                draw->PopClipRect();
-            }
+        const float step_w = std::min(width - pad_x * 2.f, 640.f * s);
+        const float step_h = 66.f * s;
+        const float step_gap = 12.f * s;
+        float sy = hp0.y + start_y + 44.f * s;
+        for (int i = 0; i < 4; ++i) {
+            if (sy + step_h > hp1.y - 18.f * s) break;
+            const ImVec2 sa(hp0.x + pad_x, sy);
+            const ImVec2 sb(sa.x + step_w, sy + step_h);
+            draw_glass_panel(draw, sa, sb, 13.f * s, pal.card_elevated, pal.border, true);
+            draw->PushClipRect(ImVec2(sa.x + 4.f * s, sa.y + 4.f * s), ImVec2(sb.x - 4.f * s, sb.y - 4.f * s), true);
+
+            // Minimal UN crimson step badge
+            const ImVec2 ba(sa.x + 14.f * s, std::round(sa.y + (step_h - 32.f * s) * 0.5f));
+            const ImVec2 bb(ba.x + 36.f * s, ba.y + 32.f * s);
+            draw->AddRectFilled(ba, bb, col(accent, 0.16f), 9.f * s);
+            draw->AddRect(ba, bb, col(accent, 0.65f), 9.f * s, 0, 1.f);
+            const ImVec2 ns = bold->CalcTextSizeA(13.f * s, FLT_MAX, 0.f, steps[i].num);
+            draw->AddText(bold, 13.f * s, ImVec2(std::round(ba.x + (36.f * s - ns.x) * 0.5f), center_text_y(ba.y, bb.y, ns.y)), col(text), steps[i].num);
+
+            const float wrap_w = step_w - 82.f * s;
+            const ImVec2 t_sz = bold->CalcTextSizeA(15.f * s, FLT_MAX, wrap_w, steps[i].title);
+            const ImVec2 d_sz = regular->CalcTextSizeA(12.8f * s, FLT_MAX, wrap_w, steps[i].desc);
+            const float text_gap = 5.f * s;
+            const float block_y = center_text_y(sa.y, sb.y, t_sz.y + text_gap + d_sz.y);
+            draw_luminous_text(draw, bold, 15.f * s, ImVec2(bb.x + 16.f * s, block_y), steps[i].title, text, 1.f, true);
+            draw->AddText(regular, 12.8f * s, ImVec2(bb.x + 16.f * s, std::round(block_y + t_sz.y + text_gap)), col(text_soft), steps[i].desc, nullptr, wrap_w);
+            draw->PopClipRect();
+            sy += step_h + step_gap;
         }
+
         ImGui::EndChild();
         ImGui::PopStyleColor();
     } else {
@@ -1070,7 +1151,7 @@ void draw_ui(App& app, void* handle) {
             ImGui::InputTextWithHint("##field_search", tr("搜索字段名 / RVA / 备注…", "Search field, RVA, note…"), search_buf, sizeof(search_buf));
             ImGui::SameLine();
             if (glass_button(by_checklist ? tr("按清单组##grp_mode", "Checklist##grp_mode") : tr("按分类##grp_mode", "By Group##grp_mode"),
-                             ImVec2(98.f * s, 28.f * s), false, true, &sapphire))
+                             ImVec2(98.f * s, 28.f * s), pal, ButtonStyle::Neutral))
                 by_checklist = !by_checklist;
             ImGui::Dummy(ImVec2(0, 2.f * s));
             const char* flt_labels[]{tr("全部", "All"), tr("已定位", "Located"), tr("候选", "Candidate"), tr("缺口/未支持", "Issues")};
@@ -1086,12 +1167,12 @@ void draw_ui(App& app, void* handle) {
         if (split) {
             const ImVec2 lp0(origin.x + x, origin.y + body_y);
             const ImVec2 lp1(lp0.x + left_w, lp0.y + body_h);
-            draw_glass_panel(draw, lp0, lp1, 12.f * s, card, border_strong, true);
+            draw_glass_panel(draw, lp0, lp1, 16.f * s, pal.card, pal.border_strong, true);
 
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
             ImGui::BeginChild("##fields_panel", ImVec2(left_w, body_h), ImGuiChildFlags_AlwaysUseWindowPadding);
             draw_filter_toolbar();
-            result_rows(*result, selected, q_lower, status_filter, by_checklist, copied);
+            result_rows(*result, selected, q_lower, status_filter, by_checklist, copied, pal);
             ImGui::EndChild();
             ImGui::PopStyleColor();
 
@@ -1101,7 +1182,7 @@ void draw_ui(App& app, void* handle) {
         const float right_w = split ? (width - left_w - gap) : width;
         const ImVec2 rp0(origin.x + (split ? (x + left_w + gap) : x), origin.y + body_y);
         const ImVec2 rp1(rp0.x + right_w, rp0.y + body_h);
-        draw_glass_panel(draw, rp0, rp1, 12.f * s, card, border_strong, true);
+        draw_glass_panel(draw, rp0, rp1, 16.f * s, pal.card, pal.border_strong, true);
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
         ImGui::BeginChild("##output_panel", ImVec2(right_w, body_h), ImGuiChildFlags_AlwaysUseWindowPadding);
@@ -1114,10 +1195,10 @@ void draw_ui(App& app, void* handle) {
 
         if (view == 4 && !split) {
             draw_filter_toolbar();
-            result_rows(*result, selected, q_lower, status_filter, by_checklist, copied);
+            result_rows(*result, selected, q_lower, status_filter, by_checklist, copied, pal);
         } else {
             const std::string& active_doc = view == 1 ? engineering : view == 2 ? header_code : view == 3 ? json_dump : post;
-            code_preview(active_doc, "##output_preview");
+            code_preview(active_doc, "##output_preview", pal);
         }
         ImGui::EndChild();
         ImGui::PopStyleColor();
@@ -1128,20 +1209,20 @@ void draw_ui(App& app, void* handle) {
             : view == 2 ? tr("复制头文件", "Copy header")
             : view == 3 ? tr("复制 JSON", "Copy JSON")
             : tr("复制帖子", "Copy post");
-        if (glass_button(copy_label, ImVec2(114.f * s, 32.f * s), false, false, &sapphire)) {
+        if (glass_button(copy_label, ImVec2(114.f * s, 32.f * s), pal, ButtonStyle::OutlineAccent)) {
             const std::string& active_doc = view == 1 ? engineering : view == 2 ? header_code : view == 3 ? json_dump : post;
             ImGui::SetClipboardText(active_doc.c_str());
             copied = tr("已复制到剪贴板", "Copied to clipboard");
         }
         ImGui::SameLine();
         ImGui::BeginDisabled(state.busy);
-        if (glass_button(tr("另存归档…", "Save as…"), ImVec2(92.f * s, 32.f * s))) {
+        if (glass_button(tr("另存归档…", "Save as…"), ImVec2(92.f * s, 32.f * s), pal, ButtonStyle::Neutral)) {
             if (auto path = choose_folder(window); !path.empty()) app.save(path);
         }
         ImGui::EndDisabled();
         if (!state.saved.empty()) {
             ImGui::SameLine();
-            if (glass_button(tr("打开目录", "Open folder"), ImVec2(92.f * s, 32.f * s), false, false, &emerald))
+            if (glass_button(tr("打开目录", "Open folder"), ImVec2(92.f * s, 32.f * s), pal, ButtonStyle::OutlineGreen))
                 ShellExecuteW(window, L"open", state.saved.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             hint(utf8(state.saved.wstring()));
         }

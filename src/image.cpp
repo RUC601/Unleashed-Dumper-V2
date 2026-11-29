@@ -6,6 +6,8 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -282,6 +284,10 @@ Image Image::load(const fs::path& input, std::stop_token stop, const Progress& p
                 json::text(cov, "pe_file") != utf8(path.filename().wstring()) ||
                 json::text(cov, "sha256") != sha256(file))
                 throw std::runtime_error("伴随覆盖清单与 PE 文件不匹配，已拒绝加载以防忽略缺页：" + utf8(coverage_path.filename().wstring()));
+            if (image.region_hint.empty()) {
+                const auto cov_region = json::text(cov, "region");
+                if (cov_region == "CN" || cov_region == "WORLD" || cov_region == "NEXON") image.region_hint = cov_region;
+            }
             for (const auto& entry : json::array(cov, "sections").GetArray()) {
                 const auto rva = json::number(entry, "rva");
                 auto sec = std::find_if(image.sections.begin(), image.sections.end(),
@@ -364,7 +370,67 @@ std::vector<Span> compute_missing_spans(const Section& section) {
 }
 } // namespace
 
-PeDumpSummary save_pe_dump(const Image& image, const fs::path& output_dir, const std::string& base_name) {
+std::string local_date_ymd() {
+    SYSTEMTIME value{};
+    GetLocalTime(&value);
+    char text[16];
+    snprintf(text, sizeof(text), "%04u%02u%02u", value.wYear, value.wMonth, value.wDay);
+    return text;
+}
+
+std::string archive_version_folder(const std::string& region, const std::string& version) {
+    std::string clean = version;
+    for (char& c : clean) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_') c = '_';
+    }
+    while (!clean.empty() && (clean.back() == '.' || clean.back() == ' ')) clean.pop_back();
+    if (clean.empty() || clean == "unknown") {
+        return region.empty() ? "unknown" : (region + "-unknown");
+    }
+    auto ends_with_ci = [](const std::string& s, std::string_view suffix) {
+        if (s.size() < suffix.size()) return false;
+        for (size_t i = 0; i < suffix.size(); ++i) {
+            if (std::toupper(static_cast<unsigned char>(s[s.size() - suffix.size() + i])) !=
+                std::toupper(static_cast<unsigned char>(suffix[i])))
+                return false;
+        }
+        return true;
+    };
+    const bool ends_with_digit = std::isdigit(static_cast<unsigned char>(clean.back())) != 0;
+    if (region == "CN" && ends_with_digit && !ends_with_ci(clean, "N")) clean += "N";
+    else if (region == "NEXON" && ends_with_digit && !ends_with_ci(clean, "KB")) clean += "KB";
+    return clean;
+}
+
+fs::path allocate_pe_dump_dir(const fs::path& root, const std::string& region, const std::string& version,
+                              const std::string& ymd) {
+    const std::string date = ymd.empty() ? local_date_ymd() : ymd;
+    const std::string ver_folder = archive_version_folder(region, version);
+    const fs::path day_dir = root / wide(date);
+    fs::create_directories(day_dir);
+    auto has_pe_dump = [](const fs::path& dir) {
+        if (!fs::exists(dir)) return false;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (!entry.is_regular_file()) continue;
+            const auto name = utf8(entry.path().filename().wstring());
+            if (name.size() > 16 && name.ends_with("_x64_memdump.exe")) return true;
+        }
+        return false;
+    };
+    for (unsigned index = 1; index < 1000; ++index) {
+        char suffix[16]{};
+        if (index > 1) snprintf(suffix, sizeof(suffix), "_%02u", index);
+        const fs::path candidate = day_dir / wide(ver_folder + suffix);
+        if (!has_pe_dump(candidate)) {
+            fs::create_directories(candidate);
+            return candidate;
+        }
+    }
+    throw std::runtime_error("无法建立新的 PE 导出目录");
+}
+
+PeDumpSummary save_pe_dump(const Image& image, const fs::path& output_dir, const std::string& base_name,
+                           const std::string& region, const std::string& archive_version) {
     if (image.header_bytes.size() < sizeof(IMAGE_DOS_HEADER) || image.image_size < 4096 || image.image_size > 512 * 1024 * 1024)
         throw std::runtime_error("缺少完整 PE 文件头，无法导出内存镜像");
     if (integer<uint16_t>(image.header_bytes, 0) != IMAGE_DOS_SIGNATURE)
@@ -443,7 +509,8 @@ PeDumpSummary save_pe_dump(const Image& image, const fs::path& output_dir, const
     }
 
     summary.sha256 = sha256(buffer);
-    const std::string stem = sanitize_stem(base_name.empty() ? (image.version.empty() ? "Overwatch.exe" : "Overwatch_" + image.version) : base_name);
+    const std::string default_ver = !archive_version.empty() ? archive_version : image.version;
+    const std::string stem = sanitize_stem(base_name.empty() ? (default_ver.empty() ? "Overwatch.exe" : "Overwatch_" + default_ver) : base_name);
     summary.pe_path = output_dir / wide(stem + "_x64_memdump.exe");
     summary.coverage_path = output_dir / wide(stem + "_x64_memdump.coverage.json");
     write_atomic(summary.pe_path, buffer);
@@ -453,6 +520,8 @@ PeDumpSummary save_pe_dump(const Image& image, const fs::path& output_dir, const
     w.StartObject();
     w.Key("schema"); w.String("unleashed-dumper-pe-coverage/1");
     w.Key("created_utc"); w.String(utc_now().c_str());
+    if (!region.empty()) { w.Key("region"); w.String(region.c_str()); }
+    if (!archive_version.empty()) { w.Key("archive_version"); w.String(archive_version.c_str()); }
     w.Key("pe_file"); w.String(utf8(summary.pe_path.filename().wstring()).c_str());
     w.Key("sha256"); w.String(summary.sha256.c_str());
     w.Key("source_kind"); w.String(image.source_kind.c_str());

@@ -1198,6 +1198,29 @@ int wmain(int argc, wchar_t** argv) {
                       cb_fld.note.find("Exact leaf callback") == std::string::npos,
                       "ray_aux_callback_corrupt_body_omits_verified_note");
             }
+            // Structured archive path layout: output\<YYYYMMDD>\<version_with_region_suffix>\ + non-overwrite _02
+            {
+                check(ud::archive_version_folder("CN", "2.25.1.0.155284") == "2.25.1.0.155284N", "archive_folder_appends_cn_suffix");
+                check(ud::archive_version_folder("CN", "2.25.1.0.155284N") == "2.25.1.0.155284N", "archive_folder_keeps_cn_suffix");
+                check(ud::archive_version_folder("NEXON", "2.25.1.0.155284") == "2.25.1.0.155284KB", "archive_folder_appends_nexon_suffix");
+                check(ud::archive_version_folder("WORLD", "2.25.1.0.155284") == "2.25.1.0.155284", "archive_folder_keeps_world_plain");
+
+                const auto out_root = parent / "structured-output";
+                const auto pe_dir1 = ud::allocate_pe_dump_dir(out_root, "CN", "2.25.1.0.155284N", "20261129");
+                check(pe_dir1 == out_root / "20261129" / "2.25.1.0.155284N", "pe_dump_dir_date_and_version");
+                const auto pe_sum1 = ud::save_pe_dump(gapped, pe_dir1, {}, "CN", "2.25.1.0.155284N");
+                check(ud::utf8(pe_sum1.pe_path.filename().wstring()) == "Overwatch_2.25.1.0.155284N_x64_memdump.exe", "pe_dump_filename_carries_cn_version");
+                const auto reloaded_region = ud::Image::load(pe_sum1.pe_path);
+                check(reloaded_region.region_hint == "CN", "pe_dump_coverage_preserves_region_hint");
+
+                const auto pe_dir2 = ud::allocate_pe_dump_dir(out_root, "CN", "2.25.1.0.155284N", "20261129");
+                check(pe_dir2 == out_root / "20261129" / "2.25.1.0.155284N_02", "pe_dump_dir_increments_without_overwrite");
+
+                const auto bundle_dir = ud::save_bundle(cn_res, out_root);
+                check(bundle_dir.parent_path().filename() == ud::wide(ud::local_date_ymd()) &&
+                      ud::utf8(bundle_dir.filename().wstring()).starts_with("2.25.1.0.155284N"),
+                      "save_bundle_uses_date_and_version_folder");
+            }
         }
 
         std::cout << "PASS " << passed.size() << " checks\n";

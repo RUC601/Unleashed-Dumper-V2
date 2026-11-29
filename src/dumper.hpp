@@ -48,7 +48,12 @@ struct PeDumpSummary {
     uint64_t code_valid{}, code_total{};
     bool code_complete{};
 };
-PeDumpSummary save_pe_dump(const Image& image, const fs::path& output_dir, const std::string& base_name = {});
+PeDumpSummary save_pe_dump(const Image& image, const fs::path& output_dir, const std::string& base_name = {},
+                           const std::string& region = {}, const std::string& archive_version = {});
+std::string local_date_ymd();
+std::string archive_version_folder(const std::string& region, const std::string& version);
+fs::path allocate_pe_dump_dir(const fs::path& root, const std::string& region, const std::string& version,
+                              const std::string& ymd = {});
 
 enum class Status { Located, Candidate, Ambiguous, Missing, Unsupported };
 std::string status_text(Status status);

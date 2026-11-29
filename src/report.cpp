@@ -5,6 +5,7 @@
 #include <rapidjson/stringbuffer.h>
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <iomanip>
 #include <set>
 #include <sstream>
@@ -272,18 +273,19 @@ Result load_result(const fs::path& path) {
 
 fs::path save_bundle(const Result& r, const fs::path& parent, Language language) {
     const auto text = forum_text(r), engineering = engineering_text(r, language), header = reference_header(r), saved = result_json(r);
-    auto version = result_version(r);
-    for (auto& c : version) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_') c = '_';
-    while (!version.empty() && version.back() == '.') version.pop_back();
-    const auto collection = parent / wide(r.region + "-" + version);
-    fs::create_directories(collection);
-    std::string name = r.created_utc;
-    for (auto& c : name) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-') c = '-';
-    for (unsigned index = 0; index < 1000; ++index) {
-        const auto path = collection / wide(name + (index ? "-" + std::to_string(index) : ""));
-        if (!fs::create_directory(path)) continue;
-        write_new(path / "forum.txt", text); write_new(path / "UN_UPDATE.md", engineering);
-        write_new(path / "offsets.generated.hpp", header); write_new(path / "result.json", saved);
+    const std::string ver_folder = archive_version_folder(r.region, result_version(r));
+    const fs::path day_dir = parent / wide(local_date_ymd());
+    fs::create_directories(day_dir);
+    for (unsigned index = 1; index < 1000; ++index) {
+        char suffix[16]{};
+        if (index > 1) snprintf(suffix, sizeof(suffix), "_%02u", index);
+        const fs::path path = day_dir / wide(ver_folder + suffix);
+        if (fs::exists(path / "result.json") || fs::exists(path / "forum.txt")) continue;
+        fs::create_directories(path);
+        write_new(path / "forum.txt", text);
+        write_new(path / "UN_UPDATE.md", engineering);
+        write_new(path / "offsets.generated.hpp", header);
+        write_new(path / "result.json", saved);
         return path;
     }
     throw std::runtime_error("无法建立新的导出目录");
