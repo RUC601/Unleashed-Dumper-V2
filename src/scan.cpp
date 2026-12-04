@@ -228,7 +228,9 @@ class Decoder {
     }
 public:
     explicit Decoder(const fs::path& runtime) {
-        dll_ = LoadLibraryExW((runtime / "capstone.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        std::error_code ec;
+        const auto dll_path = fs::absolute(runtime / "capstone.dll", ec);
+        dll_ = LoadLibraryExW((ec ? (runtime / "capstone.dll") : dll_path).c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!dll_) throw std::runtime_error("无法加载程序目录中的 Capstone 原生库");
         try {
             open_ = symbol<decltype(open_)>("cs_open"); option_ = symbol<decltype(option_)>("cs_option");
@@ -1269,8 +1271,13 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
         recipe.note = recipe.body.empty() ? "依赖字段未完整定位，未输出旧公式" : "按本次指令参数展开；静态方法，行为未验证";
         result.recipes.push_back(std::move(recipe));
     }
-    result.cmf = extract_cmf_crypto(image, stop);
+    if (!stop.stop_requested() && !image.cancelled) {
+        result.cmf = extract_cmf_crypto(image, stop);
+    } else {
+        result.cmf.note = "Cancelled during CMF crypto scan";
+    }
     {
+        const bool cmf_complete = complete && data_complete && !stop.stop_requested() && !image.cancelled;
         Field kt;
         kt.id = "cmf_keytable_rva";
         kt.name = "cmf_keytable_rva";
@@ -1282,9 +1289,9 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
         kt.note = result.cmf.note;
         if (result.cmf.valid) {
             kt.value = result.cmf.keytable_rva;
-            kt.status = (complete && !stop.stop_requested() && !image.cancelled) ? Status::Located : Status::Candidate;
+            kt.status = cmf_complete ? Status::Located : Status::Candidate;
             kt.corroboration = CorroborationStatus::VerifiedStatic;
-            kt.tri_state = {"verified_static", complete ? "verified_offline" : "partial_offline", "not_executed"};
+            kt.tri_state = {"verified_static", cmf_complete ? "verified_offline" : "partial_offline", "not_executed"};
             for (size_t i = 0; i < 4; ++i) {
                 kt.evidence.push_back({result.cmf.lea_rvas[i], "lea r?, [rip+disp32] -> keytable", "", "SignedMod512_hit_" + std::to_string(i)});
             }
@@ -1307,9 +1314,9 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
             an.note = result.cmf.valid ? "SignedMod(512) loop anchor" : result.cmf.note;
             if (result.cmf.valid) {
                 an.value = result.cmf.anchor_rvas[i];
-                an.status = (complete && !stop.stop_requested() && !image.cancelled) ? Status::Located : Status::Candidate;
+                an.status = cmf_complete ? Status::Located : Status::Candidate;
                 an.corroboration = CorroborationStatus::VerifiedStatic;
-                an.tri_state = {"verified_static", complete ? "verified_offline" : "partial_offline", "not_executed"};
+                an.tri_state = {"verified_static", cmf_complete ? "verified_offline" : "partial_offline", "not_executed"};
                 an.evidence.push_back({result.cmf.anchor_rvas[i], "SignedMod(kidx, 512)", "", "cmf_signedmod512"});
             } else {
                 an.status = Status::Missing;

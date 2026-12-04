@@ -13,10 +13,11 @@ App::App(fs::path runtime) : runtime_(std::move(runtime)) {
     state_.un_assets_dir = detect_default_un_assets_dir(runtime_);
 
     const auto settings = runtime_ / "settings.json";
-    if (fs::exists(settings)) {
+    std::error_code ec;
+    if (fs::exists(settings, ec)) {
         try {
             const auto doc = json::load(settings);
-            const auto parsed_lang = json::text(doc, "language") == "en" ? Language::English : Language::Chinese;
+            const auto parsed_lang = json::nullable_text(doc, "language") == "en" ? Language::English : Language::Chinese;
             const auto parsed_acrylic = json::flag(doc, "glass_acrylic", true);
             int parsed_preset = 1;
             if (doc.HasMember("glass_preset") && doc["glass_preset"].IsInt()) {
@@ -26,13 +27,13 @@ App::App(fs::path runtime) : runtime_(std::move(runtime)) {
             state_.glass_acrylic = parsed_acrylic;
             state_.glass_preset = parsed_preset;
 
-            const auto saved_ow = json::text(doc, "ow_client_dir");
+            const auto saved_ow = json::nullable_text(doc, "ow_client_dir");
             if (!saved_ow.empty()) state_.ow_client_dir = wide(saved_ow);
-            const auto saved_assets = json::text(doc, "un_assets_dir");
+            const auto saved_assets = json::nullable_text(doc, "un_assets_dir");
             if (!saved_assets.empty()) state_.un_assets_dir = wide(saved_assets);
-            const auto saved_cmf = json::text(doc, "cmf_override_path");
+            const auto saved_cmf = json::nullable_text(doc, "cmf_override_path");
             if (!saved_cmf.empty()) state_.cmf_override_path = wide(saved_cmf);
-            const auto saved_kr = json::text(doc, "extra_keyring_path");
+            const auto saved_kr = json::nullable_text(doc, "extra_keyring_path");
             if (!saved_kr.empty()) state_.extra_keyring_path = wide(saved_kr);
         } catch (const std::exception&) {
             state_.message = "Settings could not be read; using defaults";
@@ -82,9 +83,9 @@ void App::set_language(Language language) {
     std::scoped_lock lock(mutex_); state_.language = language;
     save_settings_locked();
 }
-void App::set_glass_acrylic(bool enabled) {
+void App::set_glass_acrylic(bool enabled, bool persist) {
     std::scoped_lock lock(mutex_); state_.glass_acrylic = enabled;
-    save_settings_locked();
+    if (persist) save_settings_locked();
 }
 void App::set_glass_preset(int preset, bool persist) {
     std::scoped_lock lock(mutex_);
@@ -169,7 +170,8 @@ void App::finish(Result result, const std::string& version, const fs::path& outp
     if (completed->cancelled) return;
     const auto saved = save_bundle(*completed, output, view().language);
     std::scoped_lock lock(mutex_); state_.saved = saved;
-    if (completed->cmf.valid && fs::exists(saved / "cmf_override.json")) {
+    std::error_code ec;
+    if (completed->cmf.valid && fs::exists(saved / "cmf_override.json", ec)) {
         state_.cmf_override_path = saved / "cmf_override.json";
         save_settings_locked();
     }
@@ -191,7 +193,8 @@ void App::open(const fs::path& file, bool scan_immediately) {
     const auto current = view();
     if (current.busy) return;
     task("打开输入", [this, file, scan_immediately, region = current.versions.region(), version = current.versions.version(), output = current.output](std::stop_token stop) {
-        if (!fs::exists(file))
+        std::error_code ec;
+        if (!fs::exists(file, ec))
             throw std::runtime_error("无法打开文件：" + utf8(file.filename().wstring()));
         if (file.extension() == L".json" && json::text(json::load(file), "schema") == "unleashed-dumper-result/2") {
             auto result = std::make_shared<Result>(load_result(file));
@@ -205,7 +208,7 @@ void App::open(const fs::path& file, bool scan_immediately) {
                     state_.versions.select(static_cast<int>(i)); state_.versions.entered[i] = result_version(*result); break;
                 }
                 state_.saved = file.parent_path();
-                if (fs::exists(state_.saved / "cmf_override.json")) {
+                if (fs::exists(state_.saved / "cmf_override.json", ec)) {
                     state_.cmf_override_path = state_.saved / "cmf_override.json";
                     save_settings_locked();
                 }
@@ -228,7 +231,7 @@ void App::open(const fs::path& file, bool scan_immediately) {
         if (!analyze && region.empty()) {
             auto cov_path = file;
             cov_path.replace_extension(L".coverage.json");
-            if (fs::exists(cov_path)) {
+            if (fs::exists(cov_path, ec)) {
                 try {
                     const auto cov = json::load(cov_path);
                     const auto r = json::text(cov, "region");
@@ -421,9 +424,9 @@ void App::sync_assets(AssetSyncRequest request) {
 void App::export_cmf_override_from_result() {
     const auto cur = view();
     if (cur.busy || !cur.result || !cur.result->cmf.valid) return;
-    task("从当前 PE 分析结果导出 cmf_override.json…", [this, res = cur.result, out_root = cur.output, build_hint = cur.asset_report ? cur.asset_report->build_version : 0u](std::stop_token) {
+    task("从当前 PE 分析结果导出 cmf_override.json…", [this, res = cur.result, out_root = cur.output, saved_dir = cur.saved, build_hint = cur.asset_report ? cur.asset_report->build_version : 0u](std::stop_token) {
         const uint32_t build = build_hint ? build_hint : parse_build_number(result_version(*res));
-        const fs::path target_dir = !view().saved.empty() ? view().saved : (out_root / wide(local_date_ymd()));
+        const fs::path target_dir = !saved_dir.empty() ? saved_dir : (out_root / wide(local_date_ymd()));
         const fs::path file = save_cmf_override(res->cmf, target_dir, build);
         std::scoped_lock lock(mutex_);
         state_.cmf_override_path = file;

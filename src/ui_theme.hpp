@@ -72,7 +72,7 @@ inline constexpr ImVec4 muted{0.73f, 0.76f, 0.82f, 1.0f};
 inline constexpr ImVec4 text_glow{1.0f, 1.0f, 1.0f, 0.24f};
 inline constexpr ImVec4 text_shadow{0.0f, 0.0f, 0.0f, 0.48f};
 
-// Official UN Brand Crimson (#E41143 / #A90A2E — matches un-dma-v3 Theme.hpp, never pinkish)
+// Official UN Brand Crimson (#E41143 / #A90A2E — never pinkish)
 inline constexpr ImVec4 accent{228.f / 255.f, 17.f / 255.f, 67.f / 255.f, 1.0f};
 inline constexpr ImVec4 accent_hover{240.f / 255.f, 26.f / 255.f, 76.f / 255.f, 1.0f};
 inline constexpr ImVec4 accent_active{169.f / 255.f, 10.f / 255.f, 46.f / 255.f, 1.0f};

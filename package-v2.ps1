@@ -1,10 +1,13 @@
 param(
     [string]$Destination,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$SkipAssetSync
 )
 $ErrorActionPreference = 'Stop'
 if (-not $SkipBuild) {
-    & (Join-Path $PSScriptRoot 'build-release.ps1')
+    $buildArgs = @{}
+    if ($SkipAssetSync) { $buildArgs['SkipAssetSync'] = $true }
+    & (Join-Path $PSScriptRoot 'build-release.ps1') @buildArgs
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
 }
 if (-not $Destination) { $Destination = Join-Path $PSScriptRoot 'dist' }
@@ -18,19 +21,29 @@ foreach ($name in $required) {
 if ((Get-FileHash (Join-Path $release 'rules.json')).Hash -ne (Get-FileHash (Join-Path $PSScriptRoot 'data/rules.json')).Hash) {
     throw 'Release rules are stale. Build before packaging.'
 }
+$assetSyncDir = Join-Path $release 'tools\asset-sync'
+if (-not $SkipAssetSync) {
+    foreach ($assetFile in @('UnleashedAssetSync.exe', 'Overwatch.keyring')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $assetSyncDir $assetFile) -PathType Leaf)) {
+            throw "Missing Asset Sync runtime file: tools/asset-sync/$assetFile (build without -SkipAssetSync or pass -SkipAssetSync explicitly)."
+        }
+    }
+}
+$readme = Join-Path $PSScriptRoot 'packaging/PORTABLE_README.zh-en.txt'
+if (-not (Test-Path -LiteralPath $readme -PathType Leaf)) {
+    throw "Missing portable README template: $readme"
+}
 $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
 $package = Join-Path $Destination "Unleashed-Dumper-V2-$stamp-windows-x64"
 if (Test-Path -LiteralPath $package) { throw 'Package destination already exists.' }
 New-Item -ItemType Directory -Path $package -Force | Out-Null
 foreach ($name in $required) { Copy-Item -LiteralPath (Join-Path $release $name) -Destination $package }
 foreach ($name in @('assets','licenses')) { Copy-Item -LiteralPath (Join-Path $release $name) -Destination $package -Recurse }
-$assetSyncDir = Join-Path $release 'tools\asset-sync'
-if (Test-Path -LiteralPath (Join-Path $assetSyncDir 'UnleashedAssetSync.exe') -PathType Leaf) {
+if (-not $SkipAssetSync) {
     New-Item -ItemType Directory -Path (Join-Path $package 'tools') -Force | Out-Null
     Copy-Item -LiteralPath $assetSyncDir -Destination (Join-Path $package 'tools\asset-sync') -Recurse
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'verify-package.ps1') -Destination $package
-$readme = Join-Path $PSScriptRoot '../../docs/unleashed-dumper/PORTABLE_README.zh-en.txt'
 Copy-Item -LiteralPath $readme -Destination (Join-Path $package 'README.txt')
 $files = @(Get-ChildItem -LiteralPath $package -File -Recurse | Sort-Object FullName | ForEach-Object {
     [ordered]@{path=$_.FullName.Substring($package.Length+1).Replace('\','/'); bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}

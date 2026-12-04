@@ -266,6 +266,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         int count{};
         auto argv = CommandLineToArgvW(GetCommandLineW(), &count);
         if (!argv) return 2;
+        struct ArgvGuard { LPWSTR* ptr; ~ArgvGuard() { if (ptr) LocalFree(ptr); } } argv_guard{argv};
         for(int i=1;i<count;++i) {
             const std::wstring arg=argv[i];
             if(arg==L"--scan"||arg==L"--dma"||arg==L"--dump-pe"||arg==L"--latest"||arg==L"--help"||arg==L"--snapshot") headless=true;
@@ -273,6 +274,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         ud::fs::path scan_path, open_path, output, snapshot_path;
         std::string region, version;
         int glass_preset_override = -1;
+        int workspace_override = -1;
+        int window_w_override = 0, window_h_override = 0;
         bool dma = false, dump_pe = false, help = false, latest = false;
         for (int i = 1; i < count; ++i) {
             const std::wstring arg = argv[i];
@@ -281,15 +284,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             else if (arg == L"--out" && i + 1 < count) output = argv[++i];
             else if (arg == L"--snapshot" && i + 1 < count) snapshot_path = argv[++i];
             else if (arg == L"--glass-preset" && i + 1 < count) glass_preset_override = std::stoi(ud::utf8(argv[++i]));
+            else if (arg == L"--workspace" && i + 1 < count) {
+                const auto ws = ud::utf8(argv[++i]);
+                if (ws == "offsets") workspace_override = 0;
+                else if (ws == "assets") workspace_override = 1;
+                else throw std::runtime_error("无效的工作台名称，请使用 offsets 或 assets");
+            }
+            else if (arg == L"--window-size" && i + 1 < count) {
+                const auto sz = ud::utf8(argv[++i]);
+                const auto x_pos = sz.find_first_of("xX");
+                if (x_pos == std::string::npos) throw std::runtime_error("窗口尺寸格式应为 宽x高（例如 960x640）");
+                window_w_override = std::stoi(sz.substr(0, x_pos));
+                window_h_override = std::stoi(sz.substr(x_pos + 1));
+            }
             else if (arg == L"--region" && i + 1 < count) region = ud::utf8(argv[++i]);
             else if (arg == L"--version" && i + 1 < count) version = ud::utf8(argv[++i]);
             else if (arg == L"--dma") dma = true;
             else if (arg == L"--dump-pe") dump_pe = true;
             else if (arg == L"--latest") latest = true;
             else if (arg == L"--help") help = true;
-            else { LocalFree(argv); throw std::runtime_error("参数无效。使用 --scan <PE或采集目录> --out <导出位置>，--dump-pe --out <目录>，或 --open <文件> 打开界面"); }
+            else { throw std::runtime_error("参数无效。使用 --scan <PE或采集目录> --out <导出位置>，--dump-pe --out <目录>，或 --open <文件> 打开界面"); }
         }
-        LocalFree(argv);
         if (help) { print("UnleashedDumperV2 --scan <PE|capture> --region CN|WORLD|NEXON --out <directory> [--version <name>]\nUnleashedDumperV2 --open <PE|report.json|result.json> [--region CN|WORLD|NEXON] [--version <name>] [--out <directory>]\nUnleashedDumperV2 --latest\nUnleashedDumperV2 --dma --region CN|WORLD|NEXON --out <directory> [--version <name>]\nUnleashedDumperV2 --dump-pe --out <directory> [--region CN|WORLD|NEXON] [--version <name>]\n"); return 0; }
         if (!region.empty() && region != "CN" && region != "WORLD" && region != "NEXON") throw std::runtime_error("请选择 CN、WORLD 或 NEXON");
         if (region.empty() && !version.empty()) throw std::runtime_error("手填版本需要同时选择 --region CN、WORLD 或 NEXON");
@@ -319,8 +334,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 dest_dir = ud::allocate_pe_dump_dir(output, region, folder_ver);
             }
             const auto summary = ud::save_pe_dump(image, dest_dir, {}, region, folder_ver);
+            const auto cmf = ud::extract_cmf_crypto(image);
+            ud::fs::path cmf_path;
+            if (cmf.valid) {
+                const uint32_t build_hint = ud::parse_build_number(!folder_ver.empty() ? folder_ver : (!version.empty() ? version : image.version));
+                cmf_path = ud::save_cmf_override(cmf, summary.pe_path.parent_path(), build_hint);
+            }
             print(ud::utf8(summary.pe_path.wstring()) + "\n");
             print(ud::utf8(summary.coverage_path.wstring()) + "\n");
+            if (!cmf_path.empty()) print(ud::utf8(cmf_path.wstring()) + "\n");
             return summary.code_complete ? 0 : 3;
         }
         if (!scan_path.empty() || dma) {
@@ -343,8 +365,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         class_registered = true;
         const float scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{0,0}, MONITOR_DEFAULTTOPRIMARY));
         MONITORINFO monitor{sizeof(monitor)}; GetMonitorInfoW(MonitorFromPoint(POINT{0,0}, MONITOR_DEFAULTTOPRIMARY), &monitor);
-        const int width = std::min(static_cast<int>(1280 * scale), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left - 32));
-        const int height = std::min(static_cast<int>(820 * scale), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top - 32));
+        const int desired_w = window_w_override >= ud::theme::min_width ? window_w_override : 1280;
+        const int desired_h = window_h_override >= ud::theme::min_height ? window_h_override : 820;
+        const int width = std::min(static_cast<int>(desired_w * scale), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left - 32));
+        const int height = std::min(static_cast<int>(desired_h * scale), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top - 32));
         window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, klass.lpszClassName, L"Unleashed Dumper", WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
             monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2, monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2,
             width, height, nullptr, nullptr, instance, nullptr);
@@ -361,8 +385,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         {
             ud::App app(runtime); current_app = &app;
             if (glass_preset_override >= 0) {
-                app.set_glass_acrylic(true);
+                app.set_glass_acrylic(true, false);
                 app.set_glass_preset(glass_preset_override, false);
+            }
+            if (workspace_override >= 0) {
+                app.set_workspace(workspace_override);
             }
             bool last_acrylic = app.view().glass_acrylic;
             int last_preset = app.view().glass_preset;

@@ -226,7 +226,8 @@ void Image::read_version() {
 }
 
 Image Image::load(const fs::path& input, std::stop_token stop, const Progress& progress) {
-    auto path = fs::is_directory(input) ? input / "report.json" : input;
+    std::error_code ec;
+    auto path = fs::is_directory(input, ec) ? input / "report.json" : input;
     Image image;
     if (path.extension() == L".json") {
         auto report = json::load(path);
@@ -275,7 +276,7 @@ Image Image::load(const fs::path& input, std::stop_token stop, const Progress& p
         // unreadable DMA pages are never promoted to valid bytes on reload.
         auto coverage_path = path;
         coverage_path.replace_extension(L".coverage.json");
-        if (fs::exists(coverage_path)) {
+        if (fs::exists(coverage_path, ec)) {
             const auto cov = json::load(coverage_path);
             if (json::text(cov, "schema") != "unleashed-dumper-pe-coverage/1")
                 throw std::runtime_error("伴随覆盖清单 schema 不受支持：" + utf8(coverage_path.filename().wstring()));
@@ -314,7 +315,8 @@ Image Image::load(const fs::path& input, std::stop_token stop, const Progress& p
             }
         }
     }
-    image.source = fs::absolute(path);
+    image.source = fs::absolute(path, ec);
+    if (ec) image.source = path;
     image.read_version();
     return image;
 }
@@ -409,9 +411,11 @@ fs::path allocate_pe_dump_dir(const fs::path& root, const std::string& region, c
     const fs::path day_dir = root / wide(date);
     fs::create_directories(day_dir);
     auto has_pe_dump = [](const fs::path& dir) {
-        if (!fs::exists(dir)) return false;
-        for (const auto& entry : fs::directory_iterator(dir)) {
-            if (!entry.is_regular_file()) continue;
+        std::error_code dir_ec;
+        if (!fs::exists(dir, dir_ec) || !fs::is_directory(dir, dir_ec)) return false;
+        for (const auto& entry : fs::directory_iterator(dir, dir_ec)) {
+            std::error_code entry_ec;
+            if (!entry.is_regular_file(entry_ec)) continue;
             const auto name = utf8(entry.path().filename().wstring());
             if (name.size() > 16 && name.ends_with("_x64_memdump.exe")) return true;
         }

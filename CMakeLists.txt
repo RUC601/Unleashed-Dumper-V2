@@ -16,7 +16,7 @@ target_include_directories(dumper_core PUBLIC src)
 target_include_directories(dumper_core SYSTEM PRIVATE
     vendor/rapidjson vendor/capstone/include vendor/vmm)
 target_compile_definitions(dumper_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
-target_link_libraries(dumper_core PUBLIC bcrypt winhttp)
+target_link_libraries(dumper_core PUBLIC advapi32 bcrypt winhttp)
 
 if(DUMPER_BUILD_TESTS)
     add_executable(dumper_v2_tests tests/dumper_v2_tests.cpp)
@@ -49,6 +49,8 @@ add_custom_target(dumper_runtime ALL
     COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidjson/license.txt" "$<TARGET_FILE_DIR:UnleashedDumperV2>/licenses/rapidjson.txt"
     COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/vendor/capstone/LICENSE.TXT" "$<TARGET_FILE_DIR:UnleashedDumperV2>/licenses/capstone.txt"
     COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/vendor/vmm/LICENSE.txt" "$<TARGET_FILE_DIR:UnleashedDumperV2>/licenses/leechcore.txt"
-    COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/vendor/vmm/license_info_all.txt" "$<TARGET_FILE_DIR:UnleashedDumperV2>/licenses/vmm-runtime-info.txt")
+    COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/vendor/vmm/license_info_all.txt" "$<TARGET_FILE_DIR:UnleashedDumperV2>/licenses/vmm-runtime-info.txt"
+    COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/vendor/owlib/LICENSE" "$<TARGET_FILE_DIR:UnleashedDumperV2>/licenses/owlib.txt"
+    COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/vendor/owlib/TACTLib/LICENSE" "$<TARGET_FILE_DIR:UnleashedDumperV2>/licenses/tactlib.txt")
 add_dependencies(UnleashedDumperV2 dumper_runtime)
 endif()

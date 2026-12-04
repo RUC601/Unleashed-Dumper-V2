@@ -1,0 +1,25 @@
+Vendored OWLib / TACTLib subset for UnleashedAssetSync
+======================================================
+
+This directory contains the minimal source subset required to build
+`asset_sync/UnleashedAssetSync.csproj` standalone with zero external workspace
+path dependencies.
+
+Upstream repositories & pinned commits:
+- OWLib (TankLib): https://github.com/overtools/OWLib
+  Commit: 8b6cab090fb5fa0f3356d6726936e7cb5881f093
+  License: MIT (see ./LICENSE)
+- TACTLib: https://github.com/overtools/TACTLib
+  Commit: f1855500441a7072dea26d75a2b120e43bb2b0d8
+  License: MIT (see ./TACTLib/LICENSE)
+
+Included components:
+- `TACTLib/TACTLib/` — CASC/TACT archive and Tank manifest/crypto reader
+- `TankLib/`         — Overwatch STU, chunked model, texture, and keyring support
+- `Directory.Build.props` — Preserves `<CETCompat>false</CETCompat>` workaround
+  from upstream OWLib (https://github.com/dotnet/runtime/issues/110000).
+
+Local vendoring adjustments:
+- `TACTLib/TACTLib/TACTLib.csproj`: Replaced upstream `SetSourceRevisionIdGit`
+  (`git describe`) target with pinned `<SourceRevisionId>vendored+f1855500</SourceRevisionId>`
+  so source-tarball builds outside Git complete without `MSB3073` warnings.

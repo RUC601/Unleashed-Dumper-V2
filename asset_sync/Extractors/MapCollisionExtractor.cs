@@ -59,18 +59,21 @@ public sealed class MapCollisionExtractor {
 
         // Index existing *.tri files by 4-hex prefix (case-insensitive)
         var existingByPrefix = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        string mapsDir = Path.Combine(assetsDir, "maps");
-        if (Directory.Exists(mapsDir)) {
-            foreach (var file in Directory.EnumerateFiles(mapsDir, "*.tri")) {
-                var fname = Path.GetFileName(file);
-                int us = fname.IndexOf('_');
-                string prefix = us > 0 ? fname[..us] : Path.GetFileNameWithoutExtension(fname);
-                if (prefix.Length >= 4) {
-                    existingByPrefix[prefix.ToUpperInvariant()] = fname;
+        if (!string.IsNullOrWhiteSpace(assetsDir)) {
+            string mapsDir = Path.Combine(assetsDir, "maps");
+            if (Directory.Exists(mapsDir)) {
+                foreach (var file in Directory.EnumerateFiles(mapsDir, "*.tri")) {
+                    var fname = Path.GetFileName(file);
+                    int us = fname.IndexOf('_');
+                    string prefix = us > 0 ? fname[..us] : Path.GetFileNameWithoutExtension(fname);
+                    if (prefix.Length >= 4) {
+                        existingByPrefix[prefix.ToUpperInvariant()] = fname;
+                    }
                 }
             }
         }
 
+        var byHexId = new Dictionary<string, MapDiffItem>(StringComparer.OrdinalIgnoreCase);
         foreach (var headerGuid in mapHeaderGuids.OrderBy(teResourceGUID.Index)) {
             var header = session.GetInstance<STUMapHeader>(headerGuid);
             if (header == null || header.m_78715D57 == null || header.m_78715D57.Length == 0) continue;
@@ -90,7 +93,7 @@ public sealed class MapCollisionExtractor {
                 ? existingFile
                 : $"{hexId}_{SanitizeMapName(name)}.tri";
 
-            list.Add(new MapDiffItem {
+            var candidate = new MapDiffItem {
                 HexId = hexId,
                 MapIndex = mapIndex,
                 Guid = teResourceGUID.AsString(headerGuid),
@@ -101,10 +104,24 @@ public sealed class MapCollisionExtractor {
                 TriFilename = triName,
                 Exists = exists,
                 IsNew = !exists,
-            });
+            };
+
+            if (!byHexId.TryGetValue(hexId, out var prev) ||
+                ModePriorityRank(candidate.Mode) < ModePriorityRank(prev.Mode)) {
+                byHexId[hexId] = candidate;
+            }
         }
 
+        list.AddRange(byHexId.Values);
         return list.OrderByDescending(m => m.IsNew).ThenBy(m => m.MapIndex).ToList();
+    }
+
+    private static int ModePriorityRank(string modeName) {
+        string lower = (modeName ?? "").ToLowerInvariant();
+        for (int r = 0; r < CoreModePriority.Length; ++r) {
+            if (lower.Contains(CoreModePriority[r], StringComparison.Ordinal)) return r;
+        }
+        return CoreModePriority.Length;
     }
 
     public MapSyncResult ExtractMap(
@@ -200,10 +217,21 @@ public sealed class MapCollisionExtractor {
             ulong variantGuid = resMap.m_BF231F12;
             if (variantGuid == 0) continue;
 
-            // Check that MODEL_GROUP or ENTITY chunk actually exists in CASC
-            ulong mgKey = header.GetChunkKey(variantGuid, Enums.teMAP_PLACEABLE_TYPE.MODEL_GROUP);
-            using var probe = session.OpenFile(mgKey);
-            if (probe == null) continue;
+            // Check that MODEL_GROUP, ENTITY, or SINGLE_MODEL chunk actually exists in CASC
+            bool hasPlaceables = false;
+            foreach (var ptype in new[] {
+                         Enums.teMAP_PLACEABLE_TYPE.MODEL_GROUP,
+                         Enums.teMAP_PLACEABLE_TYPE.ENTITY,
+                         Enums.teMAP_PLACEABLE_TYPE.SINGLE_MODEL
+                     }) {
+                ulong pKey = header.GetChunkKey(variantGuid, ptype);
+                using var probe = session.OpenFile(pKey);
+                if (probe != null) {
+                    hasPlaceables = true;
+                    break;
+                }
+            }
+            if (!hasPlaceables) continue;
 
             string modeName = "Standard";
             if (header.m_D97BC44F != null && i < header.m_D97BC44F.Length) {
@@ -364,6 +392,14 @@ public sealed class MapCollisionExtractor {
                 var hullVerts = hull.m_88FCECD7;
                 var hullPlanes = hull.m_0674FD43;
                 if (hullVerts.Length < 4 || hullPlanes.Length < 4) continue;
+                bool allFinite = true;
+                for (int i = 0; i < hullVerts.Length; ++i) {
+                    if (!IsFinite(hullVerts[i])) {
+                        allFinite = false;
+                        break;
+                    }
+                }
+                if (!allFinite) continue;
 
                 var tris = TriangulateConvexFromPlanes(hullVerts, hullPlanes);
                 if (tris.Count == 0) continue;
@@ -475,6 +511,10 @@ public sealed class MapCollisionExtractor {
         teVec3 translation,
         teVec3 scale,
         teQuat rotation) {
+        if (!IsFinite(translation) || !IsFinite(scale) ||
+            !float.IsFinite(rotation.X) || !float.IsFinite(rotation.Y) || !float.IsFinite(rotation.Z) || !float.IsFinite(rotation.W)) {
+            return;
+        }
         var t = new Vector3(translation.X, translation.Y, translation.Z);
         var s = new Vector3(scale.X, scale.Y, scale.Z);
         var q = new Quaternion(rotation.X, rotation.Y, rotation.Z, rotation.W);
@@ -529,6 +569,9 @@ public sealed class MapCollisionExtractor {
     }
 
     private static bool IsFinite(teVec3A v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+
+    private static bool IsFinite(teVec3 v) =>
         float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 
     public static string SanitizeMapName(string raw) {

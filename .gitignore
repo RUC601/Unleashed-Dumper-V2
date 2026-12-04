@@ -9,3 +9,7 @@
 *.suo
 /asset_sync/bin/
 /asset_sync/obj/
+/vendor/owlib/TACTLib/TACTLib/bin/
+/vendor/owlib/TACTLib/TACTLib/obj/
+/vendor/owlib/TankLib/bin/
+/vendor/owlib/TankLib/obj/

@@ -63,7 +63,9 @@ DmaSession::DmaSession(const fs::path& runtime) : native_(std::make_unique<Nativ
     auto& n = *native_;
     n.mutex = CreateMutexW(nullptr, FALSE, L"Local\\UnleashedDumperV2_DeviceSession");
     if (!n.mutex || GetLastError() == ERROR_ALREADY_EXISTS) throw std::runtime_error("另一个 V2 正在使用 DMA；关闭它的连接后重试");
-    n.module = LoadLibraryExW((runtime / "vmm.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    std::error_code ec;
+    const auto vmm_path = fs::absolute(runtime / "vmm.dll", ec);
+    n.module = LoadLibraryExW((ec ? (runtime / "vmm.dll") : vmm_path).c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!n.module) throw std::runtime_error("无法加载 DMA 运行库（Windows error " + std::to_string(GetLastError()) +
         "）；请使用完整运行目录，包含 vmm / leechcore / FTD3XX / vcruntime140");
     n.initialize = n.symbol<decltype(n.initialize)>("VMMDLL_Initialize");

@@ -754,12 +754,141 @@ void verify_synthetic_4layers(const ud::fs::path& runtime, const ud::fs::path& t
               canc_res.cancelled, "cancelled_image_flag_propagates");
     }
 }
+
+void verify_standalone_unit_checks(const ud::fs::path& runtime, const ud::fs::path& parent) {
+    verify_synthetic_4layers(runtime, parent);
+
+    // Build number parser
+    check(ud::parse_build_number("2.25.1.0.155284N") == 155284 &&
+          ud::parse_build_number("prometheus-2_25_1_0-154905") == 154905 &&
+          ud::parse_build_number("2.25.1.0.155284KB") == 155284,
+          "unit_parse_build_number_handles_all_formats");
+
+    // AssetSync JSON & JSONL parsers (including nullable fields and type-mismatch resilience)
+    const auto null_rep = ud::parse_asset_scan_json(R"({
+        "ok": true, "ow_dir": "E:\\OW", "assets_dir": "",
+        "client_version": "prometheus-2_25_1_0-154905", "build_version": 154905,
+        "region": "DEV", "crypto_status": "built-in", "error": null,
+        "hero_total": 1, "hero_new_count": 1, "map_total": 1, "map_new_count": 0,
+        "heroes": [{"hero_id_hex":"0x02E000000000013B","hero_low_hex":"0x13B","guid":"00000000013B.075","name":"Ana","zh_name":null,"slug":"ana","role":"Support","has_avatar":false,"has_overlay":false,"ability_total":5,"ability_missing":5,"is_new":true}],
+        "maps": [{"hex_id":"0688","map_index":1672,"name":"Practice Range","mode":"Practice Range","tri_filename":"0688_practice_range.tri","exists":true,"is_new":false}]
+    })");
+    check(null_rep.ok && null_rep.heroes.size() == 1 && null_rep.heroes[0].zh_name.empty() && null_rep.error.empty(),
+          "unit_asset_sync_nullable_scan_json");
+
+    ud::AssetProgressEvent ev;
+    check(!ud::parse_asset_progress_line(R"json({"event":"progress","done":"bad","total":5})json", ev),
+          "unit_asset_sync_malformed_progress_type_returns_false");
+    check(!ud::parse_asset_progress_line(R"json({"event":"done","ok":"not_a_bool"})json", ev),
+          "unit_asset_sync_malformed_done_type_returns_false");
+
+    // English diagnostics: verify exact grammar, no dropped nouns, no fullwidth parens, no \u escapes.
+    const auto en_scan = ud::diagnostic_text(ud::Language::English, "扫描完成：英雄 54（新增/缺项 3），地图 322（新增/缺项 1）");
+    check(en_scan == "Scan complete: heroes 54 (new/missing 3), maps 322 (new/missing 1)",
+          "unit_english_diag_scan_summary_complete");
+    const auto en_no_out = ud::diagnostic_text(ud::Language::English, "UnleashedAssetSync 未返回输出（exit=1）：boom");
+    check(en_no_out == "UnleashedAssetSync produced no output (exit=1): boom",
+          "unit_english_diag_no_output_ascii_parens");
+    const auto en_dma = ud::diagnostic_text(ud::Language::English, "DMA 已断开，请重新连接");
+    check(en_dma == "DMA disconnected; reconnect and retry" && en_dma.find("\\u") == std::string::npos,
+          "unit_english_diag_dma_disconnected_reconnect");
+    check(ud::diagnostic_text(ud::Language::English, "已选择 CN，可修改版本后开始分析") ==
+              "Selected CN; edit the version or start analysis",
+          "unit_english_diag_select_line_no_shadow");
+    check(ud::diagnostic_text(ud::Language::English, "资产差异扫描完成") == "Asset diff scan complete",
+          "unit_english_diag_asset_scan_complete_no_shadow");
+
+    // Missing user-configured CMF override / extra keyring paths must fail explicitly (never silently dropped).
+    {
+        const auto dummy_ow = parent / "unit-missing-override-ow";
+        const auto dummy_assets = parent / "unit-missing-override-assets";
+        ud::fs::create_directories(dummy_ow);
+        ud::fs::create_directories(dummy_assets);
+        const auto missing_cmf = parent / "does_not_exist_cmf.json";
+        const auto missing_kr = parent / "does_not_exist_kr.txt";
+
+        auto expect_throw_exact = [](auto&& fn, const std::string& expected_zh, const std::string& expected_en, const std::string& label) {
+            bool threw = false;
+            std::string msg;
+            try {
+                fn();
+            } catch (const std::exception& ex) {
+                threw = true;
+                msg = ex.what();
+            }
+            const auto en = ud::diagnostic_text(ud::Language::English, msg);
+            check(threw && msg == expected_zh && en == expected_en, label);
+        };
+
+        const auto missing_cmf_u8 = ud::utf8(missing_cmf.wstring());
+        const auto dummy_ow_u8 = ud::utf8(dummy_ow.wstring());
+        const auto missing_kr_u8 = ud::utf8(missing_kr.wstring());
+
+        expect_throw_exact(
+            [&] { (void)ud::run_asset_scan(runtime, dummy_ow, dummy_assets, missing_cmf, {}); },
+            "CMF 覆盖文件不存在：" + missing_cmf_u8, "CMF override file not found: " + missing_cmf_u8,
+            "unit_asset_scan_rejects_missing_cmf_override");
+        expect_throw_exact(
+            [&] { (void)ud::run_asset_scan(runtime, dummy_ow, dummy_assets, dummy_ow, {}); },
+            "CMF 覆盖文件不存在：" + dummy_ow_u8, "CMF override file not found: " + dummy_ow_u8,
+            "unit_asset_scan_rejects_directory_as_cmf_override");
+        expect_throw_exact(
+            [&] { (void)ud::run_asset_scan(runtime, dummy_ow, dummy_assets, {}, missing_kr); },
+            "额外 Keyring 文件不存在：" + missing_kr_u8, "Extra keyring file not found: " + missing_kr_u8,
+            "unit_asset_scan_rejects_missing_extra_keyring");
+
+        ud::AssetSyncRequest req_cmf;
+        req_cmf.ow_dir = dummy_ow;
+        req_cmf.assets_dir = dummy_assets;
+        req_cmf.cmf_override_path = missing_cmf;
+        expect_throw_exact(
+            [&] { (void)ud::run_asset_sync(runtime, req_cmf); },
+            "CMF 覆盖文件不存在：" + missing_cmf_u8, "CMF override file not found: " + missing_cmf_u8,
+            "unit_asset_sync_rejects_missing_cmf_override");
+
+        ud::AssetSyncRequest req_kr;
+        req_kr.ow_dir = dummy_ow;
+        req_kr.assets_dir = dummy_assets;
+        req_kr.extra_keyring_path = missing_kr;
+        expect_throw_exact(
+            [&] { (void)ud::run_asset_sync(runtime, req_kr); },
+            "额外 Keyring 文件不存在：" + missing_kr_u8, "Extra keyring file not found: " + missing_kr_u8,
+            "unit_asset_sync_rejects_missing_extra_keyring");
+
+        expect_throw_exact(
+            [&] { (void)ud::run_asset_scan(runtime, dummy_ow, dummy_assets, {}, dummy_ow); },
+            "额外 Keyring 文件不存在：" + dummy_ow_u8, "Extra keyring file not found: " + dummy_ow_u8,
+            "unit_asset_scan_rejects_directory_as_extra_keyring");
+
+        const auto dummy_file = parent / "unit-not-a-dir.txt";
+        { std::ofstream out(dummy_file, std::ios::binary | std::ios::trunc); out << "x"; }
+        expect_throw_exact(
+            [&] { (void)ud::run_asset_scan(runtime, dummy_file, dummy_assets, {}, {}); },
+            "Overwatch 客户端目录无效或不存在", "Overwatch client directory is invalid or does not exist",
+            "unit_asset_scan_rejects_file_as_ow_dir");
+        ud::AssetSyncRequest req_file_ow;
+        req_file_ow.ow_dir = dummy_file;
+        req_file_ow.assets_dir = dummy_assets;
+        expect_throw_exact(
+            [&] { (void)ud::run_asset_sync(runtime, req_file_ow); },
+            "Overwatch 客户端目录无效或不存在", "Overwatch client directory is invalid or does not exist",
+            "unit_asset_sync_rejects_file_as_ow_dir");
+    }
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     try {
+        if (argc == 4 && std::wstring(argv[1]) == L"--unit") {
+            const ud::fs::path runtime = argv[2];
+            const ud::fs::path parent = argv[3];
+            ud::fs::create_directories(parent);
+            verify_standalone_unit_checks(runtime, parent);
+            std::cout << "PASS " << passed.size() << " checks\n";
+            return 0;
+        }
         if (argc != 8) {
-            throw std::runtime_error("usage: dumper_v2_tests runtime rules cn_dump world_dump nexon_dump cn_capture temp_out_dir");
+            throw std::runtime_error("usage: dumper_v2_tests --unit runtime temp_out_dir  OR  dumper_v2_tests runtime rules cn_dump world_dump nexon_dump cn_capture temp_out_dir");
         }
         const ud::fs::path runtime = argv[1];
         const ud::fs::path rules = argv[2];
@@ -1284,12 +1413,16 @@ int wmain(int argc, wchar_t** argv) {
             }
 
             // Cancelled image with complete .text must never locate fields or claim verified_offline.
+            // Cancelled image must never reach verified_offline (including CMF crypto fields).
             {
                 auto cancelled_pe = cn_img;
                 cancelled_pe.cancelled = true;
                 const auto cancelled_res = ud::scan(cancelled_pe, rules, runtime, "CN");
                 check(cancelled_res.cancelled && cancelled_res.located_count() == 0 &&
-                      field_of(cancelled_res, "entity_root").tri_state.offline_state != "verified_offline",
+                      !cancelled_res.cmf.valid &&
+                      field_of(cancelled_res, "entity_root").tri_state.offline_state != "verified_offline" &&
+                      field_of(cancelled_res, "cmf_keytable_rva").tri_state.offline_state != "verified_offline" &&
+                      field_of(cancelled_res, "cmf_anchor_0").tri_state.offline_state != "verified_offline",
                       "cancelled_image_never_verified_offline");
             }
 
@@ -1299,7 +1432,17 @@ int wmain(int argc, wchar_t** argv) {
                      "采集期间目标模块变化，本次结果未合并；重新连接后扫描",
                      "DMA Scatter 读取 .text",
                      "PE 镜像已导出：Overwatch.exe（含缺页，详见 coverage.json）",
-                     "伴随覆盖清单与 PE 文件不匹配，已拒绝加载以防忽略缺页：test.coverage.json"
+                     "PE 镜像已导出：Overwatch.exe（已自动提取 cmf_override.json）",
+                     "伴随覆盖清单与 PE 文件不匹配，已拒绝加载以防忽略缺页：test.coverage.json",
+                     "找不到静态资产提取器：UnleashedAssetSync.exe",
+                     "Overwatch 客户端目录无效或不存在",
+                     "扫描本地 Overwatch 客户端资产差异…",
+                     "正在提取静态资产…",
+                     "客户端版本 155284 暂未内置 CMF 密钥，请先在偏移分析页加载当日 PE 导出 cmf_override.json",
+                     "从当前 PE 分析结果导出 cmf_override.json…",
+                     "已导出 CMF 密钥覆盖：cmf_override.json",
+                     "CMF 密钥表未定位，无法导出 cmf_override.json",
+                     "结果中的 cmf_crypto.keytable_hex 格式无效"
                  }) {
                 const auto en = ud::diagnostic_text(ud::Language::English, msg);
                 check(en.find("\\u") == std::string::npos && !has_cjk(en), std::string("english_diag_clean_") + en.substr(0, 24));
@@ -1394,6 +1537,51 @@ int wmain(int argc, wchar_t** argv) {
             check(ud::parse_asset_progress_line(R"json({"event":"done","ok":true,"build_version":154905,"heroes_processed":2,"maps_processed":1,"maps_written":1,"scaffold_hpp":"D:\\a\\hero_scaffold.hpp"})json", ev) &&
                   ev.type == "done" && ev.summary.ok && ev.summary.heroes_processed == 2 && ev.summary.maps_written == 1,
                   "asset_sync_parse_done_jsonl");
+
+            // Nullable JSON string fields emitted by C# (e.g. --no-zh / English-only client) must parse cleanly.
+            const auto null_rep = ud::parse_asset_scan_json(R"({
+                "ok": true, "ow_dir": "E:\\OW", "assets_dir": "",
+                "client_version": "prometheus-2_25_1_0-154905", "build_version": 154905,
+                "region": "DEV", "crypto_status": "built-in", "error": null,
+                "hero_total": 1, "hero_new_count": 1, "map_total": 1, "map_new_count": 0,
+                "heroes": [{"hero_id_hex":"0x02E000000000013B","hero_low_hex":"0x13B","guid":"00000000013B.075","name":"Ana","zh_name":null,"slug":"ana","role":"Support","has_avatar":false,"has_overlay":false,"ability_total":5,"ability_missing":5,"is_new":true}],
+                "maps": [{"hex_id":"0688","map_index":1672,"name":"Practice Range","mode":"Practice Range","tri_filename":"0688_practice_range.tri","exists":true,"is_new":false}]
+            })");
+            check(null_rep.ok && null_rep.heroes.size() == 1 && null_rep.heroes[0].zh_name.empty() && null_rep.error.empty(),
+                  "asset_sync_parse_scan_json_nullable_fields");
+
+            check(ud::parse_asset_progress_line(R"json({"event":"done","ok":true,"build_version":154905,"error":null,"scaffold_dir":null,"scaffold_hpp":null,"heroes_processed":0,"maps_processed":1,"maps_written":1,"map_results":[{"hex_id":"0688","warning":null}]})json", ev) &&
+                  ev.type == "done" && ev.summary.ok && ev.summary.scaffold_hpp.empty() && ev.summary.warnings.empty(),
+                  "asset_sync_parse_done_jsonl_nullable_fields");
+            check(!ud::parse_asset_progress_line(R"json({"event":"progress","done":"bad","total":5})json", ev) &&
+                  !ud::parse_asset_progress_line(R"json({"event":"done","ok":"not_a_bool"})json", ev),
+                  "asset_sync_parse_jsonl_type_mismatch_returns_false");
+
+            check(ud::diagnostic_text(ud::Language::English, "扫描完成：英雄 54（新增/缺项 3），地图 322（新增/缺项 1）") ==
+                      "Scan complete: heroes 54 (new/missing 3), maps 322 (new/missing 1)",
+                  "english_diag_scan_summary_exact");
+            check(ud::diagnostic_text(ud::Language::English, "UnleashedAssetSync 未返回输出（exit=1）：boom") ==
+                      "UnleashedAssetSync produced no output (exit=1): boom",
+                  "english_diag_subprocess_no_output_exact");
+            check(ud::diagnostic_text(ud::Language::English, "DMA 已断开，请重新连接") ==
+                      "DMA disconnected; reconnect and retry",
+                  "english_diag_dma_disconnected_reconnect_exact");
+
+            // load_result must reject malformed cmf_crypto payloads instead of marking cmf.valid = true.
+            {
+                const auto bad_cmf_path = parent / "bad-cmf-result.json";
+                std::string bad_json = ud::result_json(cn_res);
+                const auto pos = bad_json.find(kExpectedPrefix);
+                check(pos != std::string::npos, "result_json_contains_cmf_keytable");
+                bad_json.replace(pos, 16, "ZZZZ_NOT_HEX_123");
+                {
+                    std::ofstream out(bad_cmf_path, std::ios::binary | std::ios::trunc);
+                    out << bad_json;
+                }
+                bool rejected = false;
+                try { (void)ud::load_result(bad_cmf_path); } catch (const std::exception&) { rejected = true; }
+                check(rejected, "load_result_rejects_malformed_cmf_keytable");
+            }
         }
 
         std::cout << "PASS " << passed.size() << " checks\n";

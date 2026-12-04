@@ -9,6 +9,9 @@ foreach ($file in $manifest.files) {
     if (-not $path.StartsWith($PSScriptRoot.TrimEnd('\')+'\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid manifest path.' }
     if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $file.sha256) { throw "Missing or changed file: $($file.path)" }
 }
+foreach ($lic in @('licenses/imgui.txt','licenses/rapidjson.txt','licenses/capstone.txt','licenses/leechcore.txt','licenses/vmm-runtime-info.txt','licenses/owlib.txt','licenses/tactlib.txt')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $lic) -PathType Leaf)) { throw "Missing third-party license file: $lic" }
+}
 if (-not ('DumperPackageLibraries' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -33,9 +36,36 @@ $start.CreateNoWindow = $true
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 $process = [Diagnostics.Process]::Start($start)
+$errorTask = $process.StandardError.ReadToEndAsync()
 $help = $process.StandardOutput.ReadToEnd()
-$errorText = $process.StandardError.ReadToEnd()
+$errorText = $errorTask.GetAwaiter().GetResult()
 $process.WaitForExit()
 if ($process.ExitCode -ne 0 -or $help -notmatch '--scan') { throw "Offline startup check failed: $errorText" }
 $process.Dispose()
-Write-Output "PASS: $($manifest.files.Count) file hashes, five runtime libraries, and offline startup. No device connection was made."
+
+$assetSyncVerified = 'not bundled'
+$assetExe = Join-Path $PSScriptRoot 'tools\asset-sync\UnleashedAssetSync.exe'
+if (Test-Path -LiteralPath $assetExe -PathType Leaf) {
+    $keyring = Join-Path $PSScriptRoot 'tools\asset-sync\Overwatch.keyring'
+    if (-not (Test-Path -LiteralPath $keyring -PathType Leaf)) { throw 'Missing tools/asset-sync/Overwatch.keyring.' }
+    $asStart = New-Object System.Diagnostics.ProcessStartInfo
+    $asStart.FileName = $assetExe
+    $asStart.Arguments = '--help'
+    $asStart.WorkingDirectory = Split-Path -Parent $assetExe
+    $asStart.UseShellExecute = $false
+    $asStart.CreateNoWindow = $true
+    $asStart.RedirectStandardOutput = $true
+    $asStart.RedirectStandardError = $true
+    $asProc = [Diagnostics.Process]::Start($asStart)
+    $asErrTask = $asProc.StandardError.ReadToEndAsync()
+    $asHelp = $asProc.StandardOutput.ReadToEnd()
+    $asErr = $asErrTask.GetAwaiter().GetResult()
+    $asProc.WaitForExit()
+    if ($asProc.ExitCode -ne 0 -or $asHelp -notmatch 'scan' -or $asHelp -notmatch 'sync') {
+        throw "Asset Sync CLI offline check failed: $asErr"
+    }
+    $asProc.Dispose()
+    $assetSyncVerified = 'verified'
+}
+
+Write-Output "PASS: $($manifest.files.Count) file hashes, 7 licenses, 5 runtime libraries, offline startup, and Asset Sync ($assetSyncVerified). No device connection was made."

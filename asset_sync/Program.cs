@@ -20,9 +20,8 @@ internal static class Program {
         }
 
         string cmd = args[0].ToLowerInvariant();
-        var opts = ParseArgs(args.Skip(1).ToArray());
-
         try {
+            var opts = ParseArgs(args.Skip(1).ToArray());
             return cmd switch {
                 "scan" => RunScan(opts),
                 "sync" => RunSync(opts),
@@ -104,6 +103,7 @@ internal static class Program {
         string scaffoldDir = opts.GetValueOrDefault("scaffold-dir", Path.Combine(assetsDir, "_scaffold"));
         bool overwrite = HasFlag(opts, "overwrite");
         bool forceOverride = HasFlag(opts, "force-override");
+        bool includeZh = !HasFlag(opts, "no-zh");
         bool jsonl = HasFlag(opts, "jsonl-progress");
 
         void EmitEvent(object payload) {
@@ -116,23 +116,31 @@ internal static class Program {
             owDir, "enUS", cmfOverride, extraKeyring, forceOverride);
 
         if (session == null) {
-            EmitJsonLine(new {
+            var failPayload = new {
                 @event = "done",
                 ok = false,
                 build_version = build,
                 client_version = clientVer,
                 crypto_status = cryptoStatus,
                 error = error ?? "Failed to open Overwatch CASC",
-            });
+            };
+            if (jsonl) EmitJsonLine(failPayload);
+            else EmitJson(failPayload);
             return cryptoStatus == "unsupported-build" ? 2 : 1;
         }
 
-        var zhNames = TryLoadZhHeroNames(owDir, cmfOverride, extraKeyring, forceOverride);
-        var allHeroes = HeroAssetExtractor.ScanHeroes(session, assetsDir, zhNames);
-        var allMaps = MapCollisionExtractor.ScanMaps(session, assetsDir);
+        bool wantHeroes = !string.IsNullOrWhiteSpace(heroesFilter) && !heroesFilter.Equals("none", StringComparison.OrdinalIgnoreCase);
+        bool wantMaps = !string.IsNullOrWhiteSpace(mapsFilter) && !mapsFilter.Equals("none", StringComparison.OrdinalIgnoreCase);
 
-        var selectedHeroes = SelectHeroes(allHeroes, heroesFilter);
-        var selectedMaps = SelectMaps(allMaps, mapsFilter);
+        Dictionary<ulong, string>? zhNames = null;
+        if (wantHeroes && includeZh) {
+            zhNames = TryLoadZhHeroNames(owDir, cmfOverride, extraKeyring, forceOverride);
+        }
+        var allHeroes = wantHeroes ? HeroAssetExtractor.ScanHeroes(session, assetsDir, zhNames) : [];
+        var allMaps = wantMaps ? MapCollisionExtractor.ScanMaps(session, assetsDir) : [];
+
+        var selectedHeroes = wantHeroes ? SelectHeroes(allHeroes, heroesFilter) : [];
+        var selectedMaps = wantMaps ? SelectMaps(allMaps, mapsFilter) : [];
 
         int totalSteps = Math.Max(1, selectedHeroes.Count + selectedMaps.Count);
         int completedSteps = 0;
@@ -198,12 +206,21 @@ internal static class Program {
         string owDir = RequireOpt(opts, "ow-dir");
         string? outPath = opts.GetValueOrDefault("out");
         string lang = opts.GetValueOrDefault("lang", "enUS");
-        var dump = ExternalCryptoRegistry.DumpManifestHeaders(owDir, lang, lang);
+        string? extraKeyring = opts.GetValueOrDefault("extra-keyring");
+        var dump = ExternalCryptoRegistry.DumpManifestHeaders(owDir, lang, lang, extraKeyringPath: extraKeyring);
         var json = JsonSerializer.Serialize(dump, new JsonSerializerOptions { WriteIndented = true });
         if (!string.IsNullOrWhiteSpace(outPath)) {
             var dir = Path.GetDirectoryName(outPath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(outPath, json, new UTF8Encoding(false));
+            string tmp = outPath + $".tmp.{Environment.ProcessId}.{Guid.NewGuid():N}";
+            try {
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                File.Move(tmp, outPath, overwrite: true);
+            } finally {
+                if (File.Exists(tmp)) {
+                    try { File.Delete(tmp); } catch { }
+                }
+            }
         }
         _realStdout.WriteLine(json);
         return 0;
@@ -248,6 +265,18 @@ internal static class Program {
         return all.Where(m => set.Contains(m.HexId) || set.Contains(m.Name) || set.Contains(m.TriFilename)).ToList();
     }
 
+    private static readonly HashSet<string> ValueOptions = new(StringComparer.OrdinalIgnoreCase) {
+        "ow-dir",
+        "assets-dir",
+        "cmf-override",
+        "extra-keyring",
+        "heroes",
+        "maps",
+        "scaffold-dir",
+        "out",
+        "lang",
+    };
+
     private static Dictionary<string, string> ParseArgs(string[] args) {
         var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < args.Length; ++i) {
@@ -257,6 +286,11 @@ internal static class Program {
             int eq = key.IndexOf('=');
             if (eq > 0) {
                 dict[key[..eq]] = key[(eq + 1)..];
+            } else if (ValueOptions.Contains(key)) {
+                if (i + 1 >= args.Length || args[i + 1].StartsWith("--")) {
+                    throw new ArgumentException($"Missing value for option --{key}");
+                }
+                dict[key] = args[++i];
             } else if (i + 1 < args.Length && !args[i + 1].StartsWith("--")) {
                 dict[key] = args[++i];
             } else {
@@ -298,8 +332,8 @@ UnleashedAssetSync - Local static Overwatch CASC asset extractor for UN
 Commands:
   scan --ow-dir <dir> [--assets-dir <dir>] [--cmf-override <json>] [--extra-keyring <txt>] [--force-override] [--no-zh]
   sync --ow-dir <dir> --assets-dir <dir> [--heroes new|all|none|<slugs>] [--maps new|all|none|<hexIds>]
-       [--scaffold-dir <dir>] [--overwrite] [--cmf-override <json>] [--extra-keyring <txt>] [--force-override] [--jsonl-progress]
-  dump-manifest-headers --ow-dir <dir> [--out <json>] [--lang enUS]
+       [--scaffold-dir <dir>] [--overwrite] [--cmf-override <json>] [--extra-keyring <txt>] [--force-override] [--no-zh] [--jsonl-progress]
+  dump-manifest-headers --ow-dir <dir> [--out <json>] [--lang enUS] [--extra-keyring <txt>]
 """);
     }
 }

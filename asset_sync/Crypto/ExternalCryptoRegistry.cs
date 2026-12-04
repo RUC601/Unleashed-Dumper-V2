@@ -8,6 +8,7 @@ using System.Text.Json.Serialization;
 using TACTLib;
 using TACTLib.Client;
 using TACTLib.Client.HandlerArgs;
+using TACTLib.Core.Product.CommonV2;
 using TACTLib.Core.Product.Tank;
 using static TACTLib.Core.Product.Tank.ContentManifestFile;
 using static TACTLib.Core.Product.Tank.ManifestCryptoHandler;
@@ -221,26 +222,30 @@ internal sealed class ExternalCmfProvider : ICMFEncryptionProc {
     public ExternalCmfProvider(CmfOverrideConfig cfg, SolvedFormula formula) {
         _formula = formula;
         if (!string.IsNullOrWhiteSpace(cfg.KeytableHex)) {
-            _keytable = Convert.FromHexString(cfg.KeytableHex.Trim());
+            _keytable = ExternalCryptoRegistry.DecodeKeytableHex(cfg.KeytableHex);
         }
-        foreach (var entry in cfg.ManifestKeys) {
-            if (!string.Equals(entry.Type, "cmf", StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.IsNullOrWhiteSpace(entry.KeyHex)) {
-                var key = Convert.FromHexString(entry.KeyHex.Trim());
-                _keyByHeader[(entry.BuildVersion, entry.CountA, entry.CountB)] = key;
-                _fallbackKey ??= key;
-            }
-            if (!string.IsNullOrWhiteSpace(entry.IvHex) && !string.IsNullOrWhiteSpace(entry.DigestSha1Hex)) {
-                _ivByDigest[entry.DigestSha1Hex.Trim()] = Convert.FromHexString(entry.IvHex.Trim());
+        if (cfg.ManifestKeys != null) {
+            foreach (var entry in cfg.ManifestKeys) {
+                if (entry == null || !string.Equals(entry.Type, "cmf", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.IsNullOrWhiteSpace(entry.KeyHex)) {
+                    var key = ExternalCryptoRegistry.DecodeHexField(entry.KeyHex, "manifest_keys[].key_hex");
+                    _keyByHeader[(entry.BuildVersion, entry.CountA, entry.CountB)] = key;
+                    _fallbackKey ??= key;
+                }
+                if (!string.IsNullOrWhiteSpace(entry.IvHex) && !string.IsNullOrWhiteSpace(entry.DigestSha1Hex)) {
+                    _ivByDigest[entry.DigestSha1Hex.Trim()] = ExternalCryptoRegistry.DecodeHexField(entry.IvHex, "manifest_keys[].iv_hex");
+                }
             }
         }
     }
 
     public byte[] Key(CMFHeader header, int length) {
         if (_keyByHeader.TryGetValue((header.m_buildVersion, header.m_dataCount, header.m_entryCount), out var exact)) {
+            if (exact.Length < length) throw new InvalidDataException($"CMF override key too short ({exact.Length} < {length})");
             return exact[..length];
         }
         if (_fallbackKey != null && _keytable == null) {
+            if (_fallbackKey.Length < length) throw new InvalidDataException($"CMF fallback key too short ({_fallbackKey.Length} < {length})");
             return _fallbackKey[..length];
         }
         if (_keytable is { Length: 512 }) {
@@ -252,6 +257,7 @@ internal sealed class ExternalCmfProvider : ICMFEncryptionProc {
     public byte[] IV(CMFHeader header, byte[] digest, int length) {
         var digestHex = Convert.ToHexString(digest);
         if (_ivByDigest.TryGetValue(digestHex, out var exact)) {
+            if (exact.Length < length) throw new InvalidDataException($"CMF override IV too short ({exact.Length} < {length})");
             return exact[..length];
         }
         if (_keytable is { Length: 512 }) {
@@ -271,26 +277,30 @@ internal sealed class ExternalTrgProvider : ITRGEncryptionProc {
     public ExternalTrgProvider(CmfOverrideConfig cfg, SolvedFormula formula) {
         _formula = formula;
         if (!string.IsNullOrWhiteSpace(cfg.KeytableHex)) {
-            _keytable = Convert.FromHexString(cfg.KeytableHex.Trim());
+            _keytable = ExternalCryptoRegistry.DecodeKeytableHex(cfg.KeytableHex);
         }
-        foreach (var entry in cfg.ManifestKeys) {
-            if (!string.Equals(entry.Type, "trg", StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.IsNullOrWhiteSpace(entry.KeyHex)) {
-                var key = Convert.FromHexString(entry.KeyHex.Trim());
-                _keyByHeader[(entry.BuildVersion, entry.CountA)] = key;
-                _fallbackKey ??= key;
-            }
-            if (!string.IsNullOrWhiteSpace(entry.IvHex) && !string.IsNullOrWhiteSpace(entry.DigestSha1Hex)) {
-                _ivByDigest[entry.DigestSha1Hex.Trim()] = Convert.FromHexString(entry.IvHex.Trim());
+        if (cfg.ManifestKeys != null) {
+            foreach (var entry in cfg.ManifestKeys) {
+                if (entry == null || !string.Equals(entry.Type, "trg", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.IsNullOrWhiteSpace(entry.KeyHex)) {
+                    var key = ExternalCryptoRegistry.DecodeHexField(entry.KeyHex, "manifest_keys[].key_hex");
+                    _keyByHeader[(entry.BuildVersion, entry.CountA)] = key;
+                    _fallbackKey ??= key;
+                }
+                if (!string.IsNullOrWhiteSpace(entry.IvHex) && !string.IsNullOrWhiteSpace(entry.DigestSha1Hex)) {
+                    _ivByDigest[entry.DigestSha1Hex.Trim()] = ExternalCryptoRegistry.DecodeHexField(entry.IvHex, "manifest_keys[].iv_hex");
+                }
             }
         }
     }
 
     public byte[] Key(TRGHeader header, int length) {
         if (_keyByHeader.TryGetValue((header.m_buildVersion, header.m_skinCount), out var exact)) {
+            if (exact.Length < length) throw new InvalidDataException($"TRG override key too short ({exact.Length} < {length})");
             return exact[..length];
         }
         if (_fallbackKey != null && _keytable == null) {
+            if (_fallbackKey.Length < length) throw new InvalidDataException($"TRG fallback key too short ({_fallbackKey.Length} < {length})");
             return _fallbackKey[..length];
         }
         if (_keytable is { Length: 512 }) {
@@ -302,6 +312,7 @@ internal sealed class ExternalTrgProvider : ITRGEncryptionProc {
     public byte[] IV(TRGHeader header, byte[] digest, int length) {
         var digestHex = Convert.ToHexString(digest);
         if (_ivByDigest.TryGetValue(digestHex, out var exact)) {
+            if (exact.Length < length) throw new InvalidDataException($"TRG override IV too short ({exact.Length} < {length})");
             return exact[..length];
         }
         if (_keytable is { Length: 512 }) {
@@ -322,26 +333,75 @@ public static class ExternalCryptoRegistry {
         }
     }
 
+    internal static byte[] DecodeHexField(string hex, string fieldName) {
+        try {
+            return Convert.FromHexString(hex.Trim());
+        } catch (FormatException ex) {
+            throw new InvalidDataException($"Invalid hex in cmf_override.json field '{fieldName}': {ex.Message}", ex);
+        }
+    }
+
+    internal static byte[] DecodeKeytableHex(string hex) {
+        var bytes = DecodeHexField(hex, "keytable_hex");
+        if (bytes.Length != 512) {
+            throw new InvalidDataException($"cmf_override.json keytable_hex must decode to 512 bytes (got {bytes.Length})");
+        }
+        return bytes;
+    }
+
     public static bool HasBuiltInProvider(uint buildVersion) {
         EnsureBaseProvidersInitialized();
         var cmfMap = GetManifestProvidersForProductAndInterface(TACTProduct.Overwatch, typeof(ICMFEncryptionProc));
         var trgMap = GetManifestProvidersForProductAndInterface(TACTProduct.Overwatch, typeof(ITRGEncryptionProc));
-        return cmfMap.ContainsKey(buildVersion) && trgMap.ContainsKey(buildVersion);
+        return cmfMap.TryGetValue(buildVersion, out var cmf) && cmf is not ExternalCmfProvider
+            && trgMap.TryGetValue(buildVersion, out var trg) && trg is not ExternalTrgProvider;
     }
 
-    public static CmfOverrideConfig? ApplyCmfOverride(string? overridePath, bool forceOverride, string? owDir = null) {
-        if (string.IsNullOrWhiteSpace(overridePath) || !File.Exists(overridePath)) {
+    public static bool IsExternalOverrideActive(uint buildVersion) {
+        EnsureBaseProvidersInitialized();
+        var cmfMap = GetManifestProvidersForProductAndInterface(TACTProduct.Overwatch, typeof(ICMFEncryptionProc));
+        var trgMap = GetManifestProvidersForProductAndInterface(TACTProduct.Overwatch, typeof(ITRGEncryptionProc));
+        return (cmfMap.TryGetValue(buildVersion, out var cmf) && cmf is ExternalCmfProvider)
+            || (trgMap.TryGetValue(buildVersion, out var trg) && trg is ExternalTrgProvider);
+    }
+
+    public static CmfOverrideConfig? ApplyCmfOverride(
+        string? overridePath,
+        bool forceOverride,
+        string? owDir = null,
+        ClientHandler? client = null,
+        string textLang = "enUS",
+        string speechLang = "enUS",
+        string? region = null,
+        string? extraKeyringPath = null) {
+        if (string.IsNullOrWhiteSpace(overridePath)) {
             return null;
+        }
+        if (!File.Exists(overridePath)) {
+            throw new FileNotFoundException($"CMF override file not found: {overridePath}", overridePath);
         }
         var json = File.ReadAllText(overridePath);
         var cfg = JsonSerializer.Deserialize<CmfOverrideConfig>(json)
                   ?? throw new InvalidDataException($"Invalid cmf_override JSON: {overridePath}");
 
+        bool hasKeytable = !string.IsNullOrWhiteSpace(cfg.KeytableHex);
+        bool hasManifestKey = cfg.ManifestKeys != null && cfg.ManifestKeys.Any(e => e != null && !string.IsNullOrWhiteSpace(e.KeyHex));
+        if (!hasKeytable && !hasManifestKey) {
+            throw new InvalidDataException($"cmf_override.json provides neither keytable_hex nor manifest_keys: {overridePath}");
+        }
+
         uint targetBuild = cfg.BuildVersion;
         ManifestHeaderDump? probedHeaders = null;
-        if (!string.IsNullOrWhiteSpace(owDir)) {
+        if (client != null) {
             try {
-                probedHeaders = DumpManifestHeaders(owDir);
+                probedHeaders = DumpManifestHeaders(client, textLang, speechLang, region);
+                if (targetBuild == 0) targetBuild = probedHeaders.BuildVersion;
+            } catch {
+                // fallback to preset if header dump fails
+            }
+        } else if (!string.IsNullOrWhiteSpace(owDir)) {
+            try {
+                probedHeaders = DumpManifestHeaders(owDir, textLang, speechLang, region, extraKeyringPath);
                 if (targetBuild == 0) targetBuild = probedHeaders.BuildVersion;
             } catch {
                 // fallback to preset if header dump fails
@@ -352,12 +412,13 @@ public static class ExternalCryptoRegistry {
         }
         cfg.BuildVersion = targetBuild;
 
-        SolvedFormula formula = BlizzardFormulaSolver.PresetToFormula(cfg.FormulaPreset ?? "154905");
-        if (string.Equals(cfg.FormulaPreset ?? "auto", "auto", StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(cfg.KeytableHex)
+        string preset = string.IsNullOrWhiteSpace(cfg.FormulaPreset) ? "auto" : cfg.FormulaPreset.Trim();
+        SolvedFormula formula = BlizzardFormulaSolver.PresetToFormula(preset);
+        if (string.Equals(preset, "auto", StringComparison.OrdinalIgnoreCase)
+            && hasKeytable
             && probedHeaders != null) {
-            var kt = Convert.FromHexString(cfg.KeytableHex.Trim());
-            var rootCmf = probedHeaders.Manifests.FirstOrDefault(m => m.Type == "cmf" && m.Encrypted && m.CountB >= 4);
+            var kt = DecodeKeytableHex(cfg.KeytableHex!);
+            var rootCmf = PickRootCmfForSolver(probedHeaders.Manifests);
             if (rootCmf != null) {
                 var solved = BlizzardFormulaSolver.TrySolveFromRootCmf(kt, rootCmf);
                 if (solved != null) formula = solved;
@@ -376,32 +437,70 @@ public static class ExternalCryptoRegistry {
             targetBuilds.Add(probedHeaders.BuildVersion);
         }
         foreach (uint b in targetBuilds) {
-            if (forceOverride || !cmfMap.ContainsKey(b)) {
+            if (forceOverride || !cmfMap.ContainsKey(b) || cmfMap[b] is ExternalCmfProvider) {
                 AddProvider(TACTProduct.Overwatch, typeof(ICMFEncryptionProc), cmfProvider, b);
             }
-            if (forceOverride || !trgMap.ContainsKey(b)) {
+            if (forceOverride || !trgMap.ContainsKey(b) || trgMap[b] is ExternalTrgProvider) {
                 AddProvider(TACTProduct.Overwatch, typeof(ITRGEncryptionProc), trgProvider, b);
             }
         }
         return cfg;
     }
 
+    private static ManifestHeaderDumpItem? PickRootCmfForSolver(List<ManifestHeaderDumpItem> manifests) {
+        ManifestHeaderDumpItem? fallback = null;
+        foreach (var m in manifests) {
+            if (m.Type != "cmf" || !m.Encrypted || m.CountB < 4) continue;
+            fallback ??= m;
+            var stem = Path.GetFileNameWithoutExtension(m.Name);
+            bool isSpeech = stem.Contains(ProductHandler_Tank.SPEECH_MANIFEST_NAME, StringComparison.OrdinalIgnoreCase);
+            bool isText = stem.Contains(ProductHandler_Tank.TEXT_MANIFEST_NAME, StringComparison.OrdinalIgnoreCase);
+            if (!isSpeech && !isText && ProductHandler_Tank.GetManifestLocale(stem) == null) {
+                return m;
+            }
+        }
+        return fallback;
+    }
+
     public static int LoadExtraKeyring(ClientHandler client, string? extraKeyringPath) {
-        if (string.IsNullOrWhiteSpace(extraKeyringPath) || !File.Exists(extraKeyringPath)) {
+        if (string.IsNullOrWhiteSpace(extraKeyringPath)) {
             return 0;
+        }
+        if (!File.Exists(extraKeyringPath)) {
+            throw new FileNotFoundException($"Extra keyring file not found: {extraKeyringPath}", extraKeyringPath);
         }
         var keyring = client.ConfigHandler?.Keyring;
         if (keyring == null) return 0;
 
         int loaded = 0;
+        int lineNo = 0;
         foreach (var rawLine in File.ReadLines(extraKeyringPath)) {
+            lineNo++;
             var line = rawLine.Split('#')[0].Trim();
             if (string.IsNullOrWhiteSpace(line)) continue;
             var parts = line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 2) continue;
-            if (parts.Length >= 3 && parts[2] == "0") continue;
-            if (!ulong.TryParse(parts[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var keyId)) continue;
-            var keyBytes = Convert.FromHexString(parts[1]);
+            if (parts.Length < 2) {
+                throw new InvalidDataException($"Invalid keyring entry at line {lineNo} in '{extraKeyringPath}': expected '<key_id_hex> <key_hex> [0|1]'");
+            }
+            bool enabled = true;
+            if (parts.Length >= 3) {
+                if (parts[2] == "0") enabled = false;
+                else if (parts[2] == "1") enabled = true;
+                else throw new InvalidDataException($"Invalid keyring enabled flag '{parts[2]}' at line {lineNo} in '{extraKeyringPath}' (expected 0 or 1)");
+            }
+            if (!ulong.TryParse(parts[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var keyId) || keyId == 0) {
+                throw new InvalidDataException($"Invalid keyring key ID '{parts[0]}' at line {lineNo} in '{extraKeyringPath}'");
+            }
+            byte[] keyBytes;
+            try {
+                keyBytes = Convert.FromHexString(parts[1]);
+            } catch (FormatException ex) {
+                throw new InvalidDataException($"Invalid keyring hex key at line {lineNo} in '{extraKeyringPath}': {ex.Message}", ex);
+            }
+            if (keyBytes.Length != 16 && keyBytes.Length != 32) {
+                throw new InvalidDataException($"Invalid keyring key length ({keyBytes.Length} bytes) at line {lineNo} in '{extraKeyringPath}': expected 16 or 32 bytes");
+            }
+            if (!enabled) continue;
             keyring.AddKey(keyId, keyBytes);
             keyring.AddKey(BinaryPrimitives.ReverseEndianness(keyId), keyBytes);
             loaded++;
@@ -409,27 +508,57 @@ public static class ExternalCryptoRegistry {
         return loaded;
     }
 
-    public static ManifestHeaderDump DumpManifestHeaders(string owDir, string textLang = "enUS", string speechLang = "enUS", string? region = null) {
+    public static ManifestHeaderDump DumpManifestHeaders(
+        string owDir,
+        string textLang = "enUS",
+        string speechLang = "enUS",
+        string? region = null,
+        string? extraKeyringPath = null) {
         var detectedRegion = region ?? DetectManifestRegion(owDir);
         var args = new ClientCreateArgs {
             TextLanguage = textLang,
             SpeechLanguage = speechLang,
             Online = false,
+            LoadRoot = false,
+            LoadVFS = false,
             HandlerArgs = new ClientCreateArgs_Tank {
                 ManifestRegion = detectedRegion,
                 LoadManifest = false,
             },
         };
         var client = new ClientHandler(owDir, args);
-        var tank = client.ProductHandler as ProductHandler_Tank
-                   ?? throw new InvalidOperationException($"Not an Overwatch installation: {owDir}");
+        if (client.Product != TACTProduct.Overwatch) {
+            throw new InvalidOperationException($"Not an Overwatch installation: {owDir} (product={client.Product})");
+        }
+        LoadExtraKeyring(client, extraKeyringPath);
+        return DumpManifestHeaders(client, textLang, speechLang, detectedRegion);
+    }
+
+    public static ManifestHeaderDump DumpManifestHeaders(
+        ClientHandler client,
+        string textLang = "enUS",
+        string speechLang = "enUS",
+        string? region = null) {
+        if (client.Product != TACTProduct.Overwatch) {
+            throw new InvalidOperationException($"Not an Overwatch installation (product={client.Product})");
+        }
+        var detectedRegion = region
+            ?? (client.CreateArgs.HandlerArgs as ClientCreateArgs_Tank)?.ManifestRegion
+            ?? DetectManifestRegion(client.BasePath);
+
+        using var rootStream = client.OpenCKey(client.ConfigHandler.BuildConfig.Root.ContentKey)
+            ?? throw new InvalidOperationException("Cannot open Overwatch root manifest from CASC");
+        List<RootFile> rootFiles;
+        using (var reader = new StreamReader(rootStream)) {
+            rootFiles = RootFile.ParseList(reader);
+        }
 
         client.InstallationInfo.Values.TryGetValue("Version", out var clientVersion);
         var dump = new ManifestHeaderDump {
             ClientVersion = clientVersion ?? "",
         };
 
-        foreach (var rf in tank.m_rootFiles) {
+        foreach (var rf in rootFiles) {
             if (string.IsNullOrWhiteSpace(rf.FileName)) continue;
             var ext = Path.GetExtension(rf.FileName).ToLowerInvariant();
             if (ext != ".cmf" && ext != ".trg") continue;

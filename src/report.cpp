@@ -285,19 +285,24 @@ Result load_result(const fs::path& path) {
         r.recipes.push_back(std::move(recipe));
     }
     for (const auto& v : notes.GetArray()) { if (!v.IsString()) throw std::runtime_error("结果说明应为文本"); r.notes.emplace_back(v.GetString(), v.GetStringLength()); }
-    if (d.HasMember("cmf_crypto") && d["cmf_crypto"].IsObject()) {
+    if (d.HasMember("cmf_crypto")) {
+        if (!d["cmf_crypto"].IsObject()) throw std::runtime_error("结果中的 cmf_crypto 应为对象");
         const auto& c = d["cmf_crypto"];
+        const auto build = json::number(c, "build_version", 0);
+        if (build > UINT32_MAX) throw std::runtime_error("结果中的 cmf_crypto.build_version 无效");
+        const auto keytable_hex = json::text(c, "keytable_hex");
+        if (keytable_hex.size() != 1024 || !std::all_of(keytable_hex.begin(), keytable_hex.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; }))
+            throw std::runtime_error("结果中的 cmf_crypto.keytable_hex 格式无效");
+        if (!c.HasMember("anchor_rvas") || !c["anchor_rvas"].IsArray() || c["anchor_rvas"].Size() != 4 ||
+            !c.HasMember("lea_rvas") || !c["lea_rvas"].IsArray() || c["lea_rvas"].Size() != 4)
+            throw std::runtime_error("结果中的 cmf_crypto 锚点列表无效");
         r.cmf.valid = true;
-        r.cmf.build_version = static_cast<uint32_t>(json::number(c, "build_version", 0));
+        r.cmf.build_version = static_cast<uint32_t>(build);
         r.cmf.keytable_rva = json::number(c, "keytable_rva", 0);
-        r.cmf.keytable_hex = json::text(c, "keytable_hex");
+        r.cmf.keytable_hex = keytable_hex;
         r.cmf.note = json::text(c, "note");
-        if (c.HasMember("anchor_rvas") && c["anchor_rvas"].IsArray() && c["anchor_rvas"].Size() == 4) {
-            for (rapidjson::SizeType i = 0; i < 4; ++i) r.cmf.anchor_rvas[i] = json::number(c["anchor_rvas"][i]);
-        }
-        if (c.HasMember("lea_rvas") && c["lea_rvas"].IsArray() && c["lea_rvas"].Size() == 4) {
-            for (rapidjson::SizeType i = 0; i < 4; ++i) r.cmf.lea_rvas[i] = json::number(c["lea_rvas"][i]);
-        }
+        for (rapidjson::SizeType i = 0; i < 4; ++i) r.cmf.anchor_rvas[i] = json::number(c["anchor_rvas"][i]);
+        for (rapidjson::SizeType i = 0; i < 4; ++i) r.cmf.lea_rvas[i] = json::number(c["lea_rvas"][i]);
         r.cmf.hit_count = 4;
     }
     return r;
@@ -312,7 +317,8 @@ fs::path save_bundle(const Result& r, const fs::path& parent, Language language)
         char suffix[16]{};
         if (index > 1) snprintf(suffix, sizeof(suffix), "_%02u", index);
         const fs::path path = day_dir / wide(ver_folder + suffix);
-        if (fs::exists(path / "result.json") || fs::exists(path / "forum.txt")) continue;
+        std::error_code ec;
+        if (fs::exists(path / "result.json", ec) || fs::exists(path / "forum.txt", ec)) continue;
         fs::create_directories(path);
         write_new(path / "forum.txt", text);
         write_new(path / "UN_UPDATE.md", engineering);

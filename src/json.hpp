@@ -16,6 +16,11 @@ inline std::string text(const Value& v, const char* key, const std::string& fall
     if (!v[key].IsString()) throw std::runtime_error(std::string("JSON 字段应为文本：") + key);
     return {v[key].GetString(), v[key].GetStringLength()};
 }
+inline std::string nullable_text(const Value& v, const char* key, const std::string& fallback = {}) {
+    if (!v.IsObject() || !v.HasMember(key) || v[key].IsNull()) return fallback;
+    if (!v[key].IsString()) throw std::runtime_error(std::string("JSON 字段应为文本：") + key);
+    return {v[key].GetString(), v[key].GetStringLength()};
+}
 inline uint64_t number(const Value& v) {
     if (v.IsUint64()) return v.GetUint64();
     if (!v.IsString()) throw std::runtime_error("JSON 整数格式错误");

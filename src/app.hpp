@@ -44,7 +44,7 @@ public:
     void set_version(const std::string& version);
     void set_output(const fs::path& output);
     void set_language(Language language);
-    void set_glass_acrylic(bool enabled);
+    void set_glass_acrylic(bool enabled, bool persist = true);
     void set_glass_preset(int preset, bool persist = true);
 
     // Asset Sync workspace actions

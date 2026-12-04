@@ -9,13 +9,20 @@
     <AssemblyName>UnleashedAssetSync</AssemblyName>
     <RootNamespace>UnleashedAssetSync</RootNamespace>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <CETCompat>false</CETCompat>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <PublishTrimmed>false</PublishTrimmed>
-    <DebugType>embedded</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <DebugType>none</DebugType>
+    <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\..\..\05_SHARED_TOOLS\owlib\source\OWLib\TACTLib\TACTLib\TACTLib.csproj" />
-    <ProjectReference Include="..\..\..\..\05_SHARED_TOOLS\owlib\source\OWLib\TankLib\TankLib.csproj" />
+    <ProjectReference Include="..\vendor\owlib\TACTLib\TACTLib\TACTLib.csproj" />
+    <ProjectReference Include="..\vendor\owlib\TankLib\TankLib.csproj" />
   </ItemGroup>
 
   <ItemGroup>

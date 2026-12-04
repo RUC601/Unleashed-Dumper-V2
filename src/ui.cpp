@@ -12,6 +12,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -228,11 +229,11 @@ const char* visible_text_end(const char* text_begin) {
 
 enum class ButtonStyle { Neutral, OutlineAccent, OutlineGreen, Primary };
 
-bool glass_button(const char* label, ImVec2 size, const ActivePalette& pal, ButtonStyle style = ButtonStyle::Neutral) {
+bool glass_button(const char* label, ImVec2 size, const ActivePalette& pal, ButtonStyle style = ButtonStyle::Neutral, bool fixed_width = false) {
     const float s = density;
     const char* visible_end = visible_text_end(label);
     const ImVec2 text_size = ImGui::CalcTextSize(label, visible_end);
-    if (size.x > 0.f) size.x = std::max(size.x, text_size.x + 22.f * s);
+    if (!fixed_width && size.x > 0.f) size.x = std::max(size.x, text_size.x + 22.f * s);
     if (size.x == 0.f) size.x = text_size.x + 24.f * s;
     if (size.y == 0.f) size.y = 34.f * s;
 
@@ -349,7 +350,8 @@ fs::path choose_filtered_file(HWND window, const wchar_t* filter, const std::str
     dialog.lStructSize = sizeof(dialog); dialog.hwndOwner = window; dialog.lpstrFile = filename; dialog.nMaxFile = static_cast<DWORD>(std::size(filename));
     dialog.lpstrFilter = filter;
     std::wstring init_dir_w;
-    if (!initial_dir.empty() && fs::exists(initial_dir)) {
+    std::error_code dir_ec;
+    if (!initial_dir.empty() && fs::exists(initial_dir, dir_ec)) {
         init_dir_w = initial_dir.wstring();
         dialog.lpstrInitialDir = init_dir_w.c_str();
     }
@@ -902,11 +904,50 @@ bool view_tab(const char* label, bool selected) {
     return clicked;
 }
 
+struct CachedPathStat {
+    double timestamp{};
+    bool exists{};
+    bool is_dir{};
+};
+
+CachedPathStat cached_path_stat(const fs::path& p) {
+    if (p.empty()) return {};
+    static std::unordered_map<std::wstring, CachedPathStat> cache;
+    const double now = ImGui::GetTime();
+    const std::wstring key = p.wstring();
+    if (auto it = cache.find(key); it != cache.end() && (now - it->second.timestamp) < 0.5) {
+        return it->second;
+    }
+    if (cache.size() >= 32) cache.clear();
+    std::error_code ec;
+    const bool exists = fs::exists(p, ec) && !ec;
+    ec.clear();
+    const bool is_dir = exists && fs::is_directory(p, ec) && !ec;
+    const CachedPathStat st{now, exists, is_dir};
+    cache[key] = st;
+    return st;
+}
+
+bool cached_file_exists(const fs::path& p) {
+    const auto st = cached_path_stat(p);
+    return st.exists && !st.is_dir;
+}
+
+bool cached_dir_exists(const fs::path& p) {
+    const auto st = cached_path_stat(p);
+    return st.exists && st.is_dir;
+}
+
 std::string short_path_label(const fs::path& p, const char* empty_fallback) {
     if (p.empty()) return empty_fallback;
     const auto full = utf8(p.wstring());
     if (full.size() <= 38) return full;
-    return "…" + full.substr(full.size() - 35);
+    size_t start = full.size() - 35;
+    // Never slice inside a multi-byte UTF-8 sequence (continuation bytes are 10xxxxxx).
+    while (start < full.size() && (static_cast<unsigned char>(full[start]) & 0xC0u) == 0x80u) {
+        ++start;
+    }
+    return "…" + full.substr(start);
 }
 
 void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette& pal, HWND window, ImVec2 origin, ImVec2 size, float x, float width) {
@@ -914,7 +955,7 @@ void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette
     auto* draw = ImGui::GetWindowDrawList();
     const auto& report = state.asset_report;
 
-    static const AssetScanReport* last_report{};
+    static std::weak_ptr<const AssetScanReport> last_report;
     static std::unordered_set<std::string> selected_heroes;
     static std::unordered_set<std::string> selected_maps;
     static char hero_search[96]{};
@@ -923,14 +964,18 @@ void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette
     static bool maps_new_only{false};
     static bool overwrite_existing{false};
 
-    if (last_report != report.get()) {
-        last_report = report.get();
+    const bool report_changed = last_report.owner_before(report) || report.owner_before(last_report);
+    if (report_changed) {
+        last_report = report;
         selected_heroes.clear();
         selected_maps.clear();
         if (report && report->ok) {
             for (const auto& h : report->heroes) if (h.is_new) selected_heroes.insert(h.slug);
             for (const auto& m : report->maps) if (m.is_new) selected_maps.insert(m.hex_id);
         }
+    } else if (!report || !report->ok) {
+        selected_heroes.clear();
+        selected_maps.clear();
     }
 
     // Header
@@ -949,6 +994,8 @@ void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette
         : report->crypto_status == "built-in" ? tr("内置支持", "Built-in")
         : report->crypto_status == "override" ? tr("PE 密钥覆盖", "PE Override")
         : report->crypto_status == "unsupported-build" ? tr("需 Day-0 密钥", "Needs Override")
+        : report->crypto_status == "invalid-override" ? tr("覆盖文件无效", "Invalid Override")
+        : report->crypto_status == "invalid-keyring" ? tr("Keyring 无效", "Invalid Keyring")
         : tr("异常", "Error");
     const ImVec4 crypto_col = !report ? muted
         : report->crypto_status == "built-in" ? emerald
@@ -962,9 +1009,11 @@ void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette
     draw_kpi_card(draw, ImVec2(origin.x + x + (kpi_w + kpi_gap) * 2.f, kpi_y), ImVec2(origin.x + x + kpi_w * 3.f + kpi_gap * 2.f, kpi_y + kpi_h),
                   tr("地图缺项 / 总数", "MAPS NEW / TOTAL"), map_val,
                   tr("MSTU LOS 碰撞 .tri", "MSTU LOS collision .tri"), report && report->map_new_count > 0 ? amber : emerald, emerald, pal);
+    const std::string crypto_sub = (report && report->crypto_status == "invalid-keyring" && !state.extra_keyring_path.empty())
+        ? utf8(state.extra_keyring_path.filename().wstring())
+        : (state.cmf_override_path.empty() ? std::string(tr("未加载外部覆盖", "No override file")) : utf8(state.cmf_override_path.filename().wstring()));
     draw_kpi_card(draw, ImVec2(origin.x + x + (kpi_w + kpi_gap) * 3.f, kpi_y), ImVec2(origin.x + x + width, kpi_y + kpi_h),
-                  tr("CMF 密钥状态", "CMF CRYPTO"), crypto_val,
-                  state.cmf_override_path.empty() ? tr("未加载外部覆盖", "No override file") : utf8(state.cmf_override_path.filename().wstring()),
+                  tr("CMF 密钥状态", "CMF CRYPTO"), crypto_val, crypto_sub,
                   crypto_col, crypto_col, pal);
 
     // Progress Bar when Busy
@@ -989,49 +1038,89 @@ void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette
     ImGui::BeginDisabled(state.busy);
 
     const float avail = ImGui::GetContentRegionAvail().x;
-    const float scan_w = 132.f * s;
-    const float path_w = (avail - scan_w - 16.f * s) * 0.5f;
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float scan_w = 128.f * s;
+    const float path_w = std::max(120.f * s, (avail - scan_w - spacing * 2.f) * 0.5f);
 
     if (glass_button((std::string(tr("OW 客户端: ", "OW Client: ")) + short_path_label(state.ow_client_dir, tr("未选择", "Select…")) + "###ow_dir").c_str(),
-                     ImVec2(path_w, 30.f * s), pal, ButtonStyle::Neutral)) {
+                     ImVec2(path_w, 30.f * s), pal, ButtonStyle::Neutral, true)) {
         if (auto p = choose_folder(window, tr("选择本地 Overwatch 安装目录", "Choose local Overwatch installation folder")); !p.empty())
             app.set_ow_client_dir(p);
     }
     hint(utf8(state.ow_client_dir.wstring()));
     ImGui::SameLine();
     if (glass_button((std::string(tr("UN 资产目录: ", "UN Assets: ")) + short_path_label(state.un_assets_dir, tr("未选择", "Select…")) + "###assets_dir").c_str(),
-                     ImVec2(path_w, 30.f * s), pal, ButtonStyle::Neutral)) {
+                     ImVec2(path_w, 30.f * s), pal, ButtonStyle::Neutral, true)) {
         if (auto p = choose_folder(window, tr("选择 UN assets 目录", "Choose UN assets directory")); !p.empty())
             app.set_un_assets_dir(p);
     }
     hint(utf8(state.un_assets_dir.wstring()));
     ImGui::SameLine();
-    if (glass_button(tr("扫描差异##asset_scan", "Scan Diff##asset_scan"), ImVec2(scan_w, 30.f * s), pal, ButtonStyle::Primary)) {
+    if (glass_button(tr("扫描差异##asset_scan", "Scan Diff##asset_scan"), ImVec2(scan_w, 30.f * s), pal, ButtonStyle::Primary, true)) {
         app.scan_assets();
     }
 
     // Row 2: CMF override + Extra keyring + Import from PE + Overwrite toggle
-    const float small_btn_w = std::min(220.f * s, avail * 0.28f);
-    if (glass_button((std::string(tr("CMF 覆盖: ", "CMF Override: ")) + short_path_label(state.cmf_override_path, tr("自动/内置", "Built-in")) + "###cmf_file").c_str(),
-                     ImVec2(small_btn_w, 28.f * s), pal, ButtonStyle::Neutral)) {
+    const bool cmf_set = !state.cmf_override_path.empty();
+    const bool cmf_missing = cmf_set && !cached_file_exists(state.cmf_override_path);
+    const bool kr_set = !state.extra_keyring_path.empty();
+    const bool kr_missing = kr_set && !cached_file_exists(state.extra_keyring_path);
+    const bool has_pe_cmf = state.result && state.result->cmf.valid;
+    const char* ow_chk_lbl = tr("覆盖已有文件", "Overwrite existing");
+    const char* pe_cmf_lbl = tr("从当前 PE 导出 CMF##pe_cmf", "Export PE CMF##pe_cmf");
+    const float ow_chk_w = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(ow_chk_lbl).x + 2.f * s;
+    const float export_w = has_pe_cmf ? (ImGui::CalcTextSize(pe_cmf_lbl, visible_text_end(pe_cmf_lbl)).x + 22.f * s) : 0.f;
+    const float clr_w = 26.f * s;
+    const float clr_gap = 4.f * s;
+    const float reserved = ow_chk_w + (has_pe_cmf ? (export_w + spacing) : 0.f) +
+        (cmf_set ? (clr_gap + clr_w) : 0.f) + (kr_set ? (clr_gap + clr_w) : 0.f) + spacing * 2.f;
+    const float rem = std::max(160.f * s, avail - reserved);
+    const float cmf_btn_w = std::max(80.f * s, rem * 0.55f);
+    const float kr_btn_w = std::max(72.f * s, rem - cmf_btn_w);
+
+    const std::string cmf_lbl = std::string(tr("CMF 覆盖: ", "CMF Override: ")) +
+        (cmf_missing ? tr("(文件缺失) ", "(missing) ") : "") +
+        short_path_label(state.cmf_override_path, tr("自动/内置", "Built-in")) + "###cmf_file";
+    if (glass_button(cmf_lbl.c_str(), ImVec2(cmf_btn_w, 28.f * s), pal, cmf_missing ? ButtonStyle::OutlineAccent : ButtonStyle::Neutral, true)) {
         if (auto p = choose_filtered_file(window, L"CMF Override JSON\0*.json\0All files\0*.*\0", tr("选择 cmf_override.json", "Select cmf_override.json"), state.output); !p.empty())
             app.set_cmf_override_path(p);
     }
-    hint(state.cmf_override_path.empty() ? tr("Day-0 新版本可加载由 PE 分析导出的 cmf_override.json", "Load PE-exported cmf_override.json for Day-0 builds") : utf8(state.cmf_override_path.wstring()));
+    hint(cmf_missing ? (std::string(tr("文件不存在：", "File not found: ")) + utf8(state.cmf_override_path.wstring()))
+         : !cmf_set ? tr("Day-0 新版本可加载由 PE 分析导出的 cmf_override.json", "Load PE-exported cmf_override.json for Day-0 builds")
+         : utf8(state.cmf_override_path.wstring()));
+    if (cmf_set) {
+        ImGui::SameLine(0, clr_gap);
+        if (glass_button("×##clr_cmf", ImVec2(clr_w, 28.f * s), pal, ButtonStyle::Neutral, true)) {
+            app.set_cmf_override_path({});
+        }
+        hint(tr("清除 CMF 覆盖（恢复内置）", "Clear CMF override (use built-in)"));
+    }
     ImGui::SameLine();
-    if (glass_button((std::string(tr("Keyring: ", "Keyring: ")) + short_path_label(state.extra_keyring_path, tr("无额外密钥", "None")) + "###kr_file").c_str(),
-                     ImVec2(small_btn_w * 0.85f, 28.f * s), pal, ButtonStyle::Neutral)) {
+    const std::string kr_lbl = std::string(tr("Keyring: ", "Keyring: ")) +
+        (kr_missing ? tr("(文件缺失) ", "(missing) ") : "") +
+        short_path_label(state.extra_keyring_path, tr("无额外密钥", "None")) + "###kr_file";
+    if (glass_button(kr_lbl.c_str(), ImVec2(kr_btn_w, 28.f * s), pal, kr_missing ? ButtonStyle::OutlineAccent : ButtonStyle::Neutral, true)) {
         if (auto p = choose_filtered_file(window, L"Keyring text\0*.txt;*.keyring\0All files\0*.*\0", tr("选择额外 TACT Keyring 文件", "Select extra TACT keyring file"), state.output); !p.empty())
             app.set_extra_keyring_path(p);
     }
-    if (state.result && state.result->cmf.valid) {
+    hint(kr_missing ? (std::string(tr("文件不存在：", "File not found: ")) + utf8(state.extra_keyring_path.wstring()))
+         : !kr_set ? tr("可选：追加额外 TACT Keyring 文本文件", "Optional: load extra TACT keyring text file")
+         : utf8(state.extra_keyring_path.wstring()));
+    if (kr_set) {
+        ImGui::SameLine(0, clr_gap);
+        if (glass_button("×##clr_kr", ImVec2(clr_w, 28.f * s), pal, ButtonStyle::Neutral, true)) {
+            app.set_extra_keyring_path({});
+        }
+        hint(tr("清除额外 Keyring", "Clear extra keyring"));
+    }
+    if (has_pe_cmf) {
         ImGui::SameLine();
-        if (glass_button(tr("从当前 PE 导出 CMF##pe_cmf", "Export PE CMF##pe_cmf"), ImVec2(146.f * s, 28.f * s), pal, ButtonStyle::OutlineAccent)) {
+        if (glass_button(pe_cmf_lbl, ImVec2(export_w, 28.f * s), pal, ButtonStyle::OutlineAccent, true)) {
             app.export_cmf_override_from_result();
         }
     }
     ImGui::SameLine();
-    ImGui::Checkbox(tr("覆盖已有文件", "Overwrite existing"), &overwrite_existing);
+    ImGui::Checkbox(ow_chk_lbl, &overwrite_existing);
 
     ImGui::EndDisabled();
     ImGui::EndChild();
@@ -1226,14 +1315,14 @@ void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette
     ImGui::EndDisabled();
     ImGui::EndDisabled();
 
-    if (!state.last_scaffold_hpp.empty() && fs::exists(state.last_scaffold_hpp)) {
+    if (!state.last_scaffold_hpp.empty() && cached_file_exists(state.last_scaffold_hpp)) {
         ImGui::SameLine();
         if (glass_button(tr("打开脚手架 .hpp##open_scaf", "Open Scaffold .hpp##open_scaf"), ImVec2(144.f * s, 32.f * s), pal, ButtonStyle::OutlineGreen)) {
             ShellExecuteW(window, L"open", state.last_scaffold_hpp.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
         hint(utf8(state.last_scaffold_hpp.wstring()));
     }
-    if (!state.un_assets_dir.empty() && fs::exists(state.un_assets_dir)) {
+    if (!state.un_assets_dir.empty() && cached_dir_exists(state.un_assets_dir)) {
         ImGui::SameLine();
         if (glass_button(tr("打开资产目录##open_assets", "Open Assets##open_assets"), ImVec2(114.f * s, 32.f * s), pal, ButtonStyle::Neutral)) {
             ShellExecuteW(window, L"open", state.un_assets_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -1279,21 +1368,29 @@ void initialize_theme(float scale) {
     primary_cfg.OversampleV = 2;
     primary_cfg.PixelSnapH = false;
     primary_cfg.RasterizerMultiply = 1.18f;
-    const auto font = [&](const char* path, const char* cjk_path, float px = 15.f) {
-        auto* face = io.Fonts->AddFontFromFileTTF(path, px, &primary_cfg);
+    wchar_t win_dir_buf[MAX_PATH]{};
+    const UINT win_dir_len = GetWindowsDirectoryW(win_dir_buf, MAX_PATH);
+    const fs::path fonts_dir = (win_dir_len > 0 && win_dir_len < MAX_PATH ? fs::path(win_dir_buf) : fs::path(L"C:\\Windows")) / L"Fonts";
+    const auto font = [&](const wchar_t* name, const wchar_t* cjk_name, float px = 15.f) {
+        std::error_code font_ec;
+        const auto primary_path = utf8((fonts_dir / name).wstring());
+        auto* face = fs::exists(fonts_dir / name, font_ec) ? io.Fonts->AddFontFromFileTTF(primary_path.c_str(), px, &primary_cfg) : nullptr;
         if (face) {
             ImFontConfig merge = primary_cfg;
             merge.MergeMode = true;
             merge.GlyphOffset.y = -1.2f;
-            const char* fallback = fs::exists(cjk_path) ? cjk_path : "C:\\Windows\\Fonts\\msyh.ttc";
-            io.Fonts->AddFontFromFileTTF(fallback, px, &merge, io.Fonts->GetGlyphRangesChineseFull());
+            const fs::path cjk_full = fs::exists(fonts_dir / cjk_name, font_ec) ? (fonts_dir / cjk_name) : (fonts_dir / L"msyh.ttc");
+            if (fs::exists(cjk_full, font_ec)) {
+                const auto cjk_utf8 = utf8(cjk_full.wstring());
+                io.Fonts->AddFontFromFileTTF(cjk_utf8.c_str(), px, &merge, io.Fonts->GetGlyphRangesChineseFull());
+            }
         }
         return face;
     };
-    regular = font("C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\msyh.ttc", 15.f);
-    bold = font("C:\\Windows\\Fonts\\segoeuib.ttf", "C:\\Windows\\Fonts\\msyhbd.ttc", 15.f);
-    mono = font("C:\\Windows\\Fonts\\consola.ttf", "C:\\Windows\\Fonts\\msyh.ttc", 15.f);
-    brand_font = font("C:\\Windows\\Fonts\\segoeuib.ttf", "C:\\Windows\\Fonts\\msyhbd.ttc", 22.f);
+    regular = font(L"segoeui.ttf", L"msyh.ttc", 15.f);
+    bold = font(L"segoeuib.ttf", L"msyhbd.ttc", 15.f);
+    mono = font(L"consola.ttf", L"msyh.ttc", 15.f);
+    brand_font = font(L"segoeuib.ttf", L"msyhbd.ttc", 22.f);
     if (!regular) regular = io.Fonts->AddFontDefault();
     if (!bold) bold = regular;
     if (!mono) mono = regular;
@@ -1361,7 +1458,7 @@ void draw_ui(App& app, void* handle) {
 
     sidebar_view(app, state, pal, window, size);
 
-    static const Result* last{};
+    static std::weak_ptr<const Result> last_result;
     static int selected = -1, view = 0, status_filter = 0;
     static bool bbcode{}, by_checklist{};
     static char search_buf[128]{};
@@ -1369,8 +1466,9 @@ void draw_ui(App& app, void* handle) {
     static std::string post, engineering, header_code, json_dump, copied;
 
     const auto& result = state.result;
-    if (last != result.get() || last_language != language) {
-        last = result.get(); last_language = language; selected = -1;
+    const bool result_changed = last_result.owner_before(result) || result.owner_before(last_result);
+    if (result_changed || last_language != language) {
+        last_result = result; last_language = language; selected = -1;
         post = result ? forum_text(*result, bbcode) : "";
         engineering = result ? engineering_text(*result, language) : "";
         header_code = result ? reference_header(*result) : "";
