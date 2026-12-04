@@ -1269,6 +1269,55 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
         recipe.note = recipe.body.empty() ? "依赖字段未完整定位，未输出旧公式" : "按本次指令参数展开；静态方法，行为未验证";
         result.recipes.push_back(std::move(recipe));
     }
+    result.cmf = extract_cmf_crypto(image, stop);
+    {
+        Field kt;
+        kt.id = "cmf_keytable_rva";
+        kt.name = "cmf_keytable_rva";
+        kt.group = "CASC / Asset Crypto";
+        kt.checklist_group = checklist_groups[12];
+        kt.kind = "rva";
+        kt.consumer = "UnleashedAssetSync / cmf_override.json (512-byte keytable)";
+        kt.anchor_layer = "layer1:cmf_signedmod512";
+        kt.note = result.cmf.note;
+        if (result.cmf.valid) {
+            kt.value = result.cmf.keytable_rva;
+            kt.status = (complete && !stop.stop_requested() && !image.cancelled) ? Status::Located : Status::Candidate;
+            kt.corroboration = CorroborationStatus::VerifiedStatic;
+            kt.tri_state = {"verified_static", complete ? "verified_offline" : "partial_offline", "not_executed"};
+            for (size_t i = 0; i < 4; ++i) {
+                kt.evidence.push_back({result.cmf.lea_rvas[i], "lea r?, [rip+disp32] -> keytable", "", "SignedMod512_hit_" + std::to_string(i)});
+            }
+        } else {
+            kt.status = result.cmf.hit_count > 4 ? Status::Ambiguous : Status::Missing;
+            kt.corroboration = CorroborationStatus::None;
+            kt.tri_state = {status_key(kt.status), "not_verified", "not_executed"};
+        }
+        result.fields.push_back(std::move(kt));
+
+        for (size_t i = 0; i < 4; ++i) {
+            Field an;
+            an.id = "cmf_anchor_" + std::to_string(i);
+            an.name = an.id;
+            an.group = "CASC / Asset Crypto";
+            an.checklist_group = checklist_groups[12];
+            an.kind = "rva";
+            an.consumer = "UnleashedAssetSync / TRG & CMF Key/IV anchor";
+            an.anchor_layer = "layer1:cmf_signedmod512";
+            an.note = result.cmf.valid ? "SignedMod(512) loop anchor" : result.cmf.note;
+            if (result.cmf.valid) {
+                an.value = result.cmf.anchor_rvas[i];
+                an.status = (complete && !stop.stop_requested() && !image.cancelled) ? Status::Located : Status::Candidate;
+                an.corroboration = CorroborationStatus::VerifiedStatic;
+                an.tri_state = {"verified_static", complete ? "verified_offline" : "partial_offline", "not_executed"};
+                an.evidence.push_back({result.cmf.anchor_rvas[i], "SignedMod(kidx, 512)", "", "cmf_signedmod512"});
+            } else {
+                an.status = Status::Missing;
+                an.tri_state = {"missing", "not_verified", "not_executed"};
+            }
+            result.fields.push_back(std::move(an));
+        }
+    }
     result.cancelled = stop.stop_requested() || image.cancelled;
     if (profile.HasMember("unresolved")) for (const auto& note : json::array(profile, "unresolved").GetArray()) {
         if (!note.IsString()) throw std::runtime_error("未解决项格式无效");

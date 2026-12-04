@@ -7,3 +7,5 @@
 /.vs/
 *.user
 *.suo
+/asset_sync/bin/
+/asset_sync/obj/

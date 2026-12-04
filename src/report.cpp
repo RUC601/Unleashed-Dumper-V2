@@ -31,7 +31,10 @@ std::string unresolved(const Result& r) {
         if (printed.insert(text).second) out << "  " << text << '\n';
     }
     for (const auto& recipe : r.recipes) if (!available(recipe.status)) out << "  " << recipe.id << " : dependencies not recovered\n";
-    for (const auto& note : r.notes) if (printed.insert(note).second) out << "  " << note << '\n';
+    for (const auto& note : r.notes) {
+        const auto text = diagnostic_text(Language::English, note);
+        if (printed.insert(text).second) out << "  " << text << '\n';
+    }
     return out.str();
 }
 void write_new(const fs::path& path, const std::string& text) {
@@ -51,6 +54,8 @@ std::string checklist_group(const Field& field) {
     if (id.starts_with("game_resolution_") || group == "screen / resolution") return checklist_groups[0];
     if (id.starts_with("viewport_") || group == "screen / viewport") return checklist_groups[1];
     if (id.starts_with("overlay_") || group.find("canvas") != std::string::npos) return checklist_groups[2];
+    if (id.starts_with("dm_") || group.find("domino") != std::string::npos) return checklist_groups[11];
+    if (id.starts_with("cmf_") || group == "CASC / Asset Crypto") return checklist_groups[12];
     if (id.starts_with("skill_") || id.starts_with("fn_skill_") || id.starts_with("ammo_") || id == "input_reload_limit_offset" || id == "input_ability_limit_offset" || group.find("ammo") != std::string::npos || group.find("skill") != std::string::npos) return checklist_groups[10];
     if (id.starts_with("ray_") || id.starts_with("game_admin_") || id.starts_with("encode_game_admin") || id.starts_with("decode_game_admin") || id == "client_game_rva" || group.find("raycast") != std::string::npos) return checklist_groups[9];
     if (id.starts_with("camera_") || id.starts_with("view_") || id == "proj_matrix" || group == "camera layout") return checklist_groups[3];
@@ -117,7 +122,7 @@ std::string engineering_text(const Result& r, Language language) {
         out << t("输入中的版本：","Version from input: ") << r.version << "\n\n";
     out << t("方法：","Method: ") << r.profile << t("。代码覆盖 ",". Code coverage ") << r.code_valid << " / " << r.code_total << t(" 字节。\n\n"," bytes.\n\n");
     out << t("字段值来自本次输入。代码定位没有代替读取或游戏行为验证；下面的文件位置是修改参考。\n\n","Values come from this input. Code extraction does not replace live-read or gameplay validation. Source locations below are update references.\n\n");
-    out << t("## 9 组清单核对矩阵 + UniCore Raycast + Skill/Ammo/Reload\n\n","## 9-Group Checklist Reconciliation Matrix + UniCore Raycast + Skill/Ammo/Reload\n\n");
+    out << t("## 9 组清单核对矩阵 + UniCore Raycast + Skill/Ammo/Reload + Domino Static Collision\n\n","## 9-Group Checklist Reconciliation Matrix + UniCore Raycast + Skill/Ammo/Reload + Domino Static Collision\n\n");
     out << "`VERSION_PROFILE_UPDATE_CHECKLIST.zh-CN.md`\n\n";
     out << t("分组 | 字段 | 值 / 状态 | 消费者 | 锚点层/来源 | 交叉核对 | 静态 / 离线 / 现场\n---|---|---|---|---|---|---\n","Group | Field | Value / Status | Consumer | Anchor layer/source | Corroboration | Static / Offline / Live\n---|---|---|---|---|---|---\n");
     const auto cell = [&](std::string value) {
@@ -219,7 +224,19 @@ std::string result_json(const Result& r) {
         w.StartObject(); string("id", recipe.id); string("name", recipe.name); string("body", recipe.body); string("note", recipe.note); string("status", status_key(recipe.status));
         w.Key("dependencies"); w.StartArray(); for (const auto& d : recipe.dependencies) w.String(d.c_str()); w.EndArray(); w.EndObject();
     }
-    w.EndArray(); w.Key("notes"); w.StartArray(); for (const auto& note : r.notes) w.String(note.c_str()); w.EndArray(); w.EndObject();
+    w.EndArray(); w.Key("notes"); w.StartArray(); for (const auto& note : r.notes) w.String(note.c_str()); w.EndArray();
+    if (r.cmf.valid) {
+        w.Key("cmf_crypto");
+        w.StartObject();
+        w.Key("build_version"); w.Uint(r.cmf.build_version);
+        w.Key("keytable_rva"); w.Uint64(r.cmf.keytable_rva);
+        string("keytable_hex", r.cmf.keytable_hex);
+        w.Key("anchor_rvas"); w.StartArray(); for (uint64_t a : r.cmf.anchor_rvas) w.Uint64(a); w.EndArray();
+        w.Key("lea_rvas"); w.StartArray(); for (uint64_t a : r.cmf.lea_rvas) w.Uint64(a); w.EndArray();
+        string("note", r.cmf.note);
+        w.EndObject();
+    }
+    w.EndObject();
     return {buffer.GetString(), buffer.GetSize()};
 }
 
@@ -268,6 +285,21 @@ Result load_result(const fs::path& path) {
         r.recipes.push_back(std::move(recipe));
     }
     for (const auto& v : notes.GetArray()) { if (!v.IsString()) throw std::runtime_error("结果说明应为文本"); r.notes.emplace_back(v.GetString(), v.GetStringLength()); }
+    if (d.HasMember("cmf_crypto") && d["cmf_crypto"].IsObject()) {
+        const auto& c = d["cmf_crypto"];
+        r.cmf.valid = true;
+        r.cmf.build_version = static_cast<uint32_t>(json::number(c, "build_version", 0));
+        r.cmf.keytable_rva = json::number(c, "keytable_rva", 0);
+        r.cmf.keytable_hex = json::text(c, "keytable_hex");
+        r.cmf.note = json::text(c, "note");
+        if (c.HasMember("anchor_rvas") && c["anchor_rvas"].IsArray() && c["anchor_rvas"].Size() == 4) {
+            for (rapidjson::SizeType i = 0; i < 4; ++i) r.cmf.anchor_rvas[i] = json::number(c["anchor_rvas"][i]);
+        }
+        if (c.HasMember("lea_rvas") && c["lea_rvas"].IsArray() && c["lea_rvas"].Size() == 4) {
+            for (rapidjson::SizeType i = 0; i < 4; ++i) r.cmf.lea_rvas[i] = json::number(c["lea_rvas"][i]);
+        }
+        r.cmf.hit_count = 4;
+    }
     return r;
 }
 
@@ -286,6 +318,10 @@ fs::path save_bundle(const Result& r, const fs::path& parent, Language language)
         write_new(path / "UN_UPDATE.md", engineering);
         write_new(path / "offsets.generated.hpp", header);
         write_new(path / "result.json", saved);
+        if (r.cmf.valid) {
+            const uint32_t build = parse_build_number(result_version(r));
+            write_new(path / "cmf_override.json", cmf_override_json(r.cmf, build));
+        }
         return path;
     }
     throw std::runtime_error("无法建立新的导出目录");

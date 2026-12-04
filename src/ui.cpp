@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ud {
 namespace {
@@ -342,26 +343,30 @@ bool segmented_two(const char* id, const char* left_label, const char* right_lab
     return toggled;
 }
 
-fs::path choose_file(HWND window, const fs::path& initial_dir = {}) {
+fs::path choose_filtered_file(HWND window, const wchar_t* filter, const std::string& title_utf8, const fs::path& initial_dir = {}) {
     wchar_t filename[32768]{};
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog); dialog.hwndOwner = window; dialog.lpstrFile = filename; dialog.nMaxFile = static_cast<DWORD>(std::size(filename));
-    dialog.lpstrFilter = L"Dump / Capture / Result\0*.exe;*.dll;*.bin;*.json\0All files\0*.*\0";
+    dialog.lpstrFilter = filter;
     std::wstring init_dir_w;
     if (!initial_dir.empty() && fs::exists(initial_dir)) {
         init_dir_w = initial_dir.wstring();
         dialog.lpstrInitialDir = init_dir_w.c_str();
     }
-    const auto title = wide(tr("打开 PE Dump 或保存结果", "Open PE Dump or saved result")); dialog.lpstrTitle = title.c_str();
+    const auto title = wide(title_utf8); dialog.lpstrTitle = title.c_str();
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     return GetOpenFileNameW(&dialog) ? fs::path(filename) : fs::path{};
 }
-fs::path choose_folder(HWND window) {
+fs::path choose_file(HWND window, const fs::path& initial_dir = {}) {
+    return choose_filtered_file(window, L"Dump / Capture / Result\0*.exe;*.dll;*.bin;*.json\0All files\0*.*\0",
+                                tr("打开 PE Dump 或保存结果", "Open PE Dump or saved result"), initial_dir);
+}
+fs::path choose_folder(HWND window, const char* title_override = nullptr) {
     IFileOpenDialog* dialog{};
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return {};
     DWORD options{};
     dialog->GetOptions(&options); dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    dialog->SetTitle(wide(tr("选择保存位置", "Choose output folder")).c_str());
+    dialog->SetTitle(wide(title_override ? title_override : tr("选择保存位置", "Choose output folder")).c_str());
     fs::path path;
     if (SUCCEEDED(dialog->Show(window))) {
         IShellItem* item{};
@@ -419,13 +424,19 @@ void chrome(App& app, const ViewState& state, const ActivePalette& pal, HWND win
     draw_luminous_text(draw, brand_font, brand_px, ImVec2(brand_x, brand_y), "UN", accent, 1.f, true);
     draw_luminous_text(draw, brand_font, brand_px, ImVec2(brand_x + un_sz.x, brand_y), "LEASHED", text, 1.f, true);
 
-    // 5. Top bar glass switches (Language + Glass Backdrop) — right redundant status pill removed
-    ImGui::SetCursorPos(ImVec2(rail + 22.f * s, (header_height - 32.f) * 0.5f * s));
-    if (segmented_two("##lang_seg", "中文", "English", language == Language::English, 152.f * s, 32.f * s, pal)) {
+    // 5. Top bar glass switches (Workspace + Language + Glass Backdrop)
+    const float switch_y = (header_height - header_switch_height) * 0.5f * s;
+    ImGui::SetCursorPos(ImVec2(rail + header_ws_offset * s, switch_y));
+    if (segmented_two("##ws_seg", tr("偏移分析", "Offsets"), tr("资产提取", "Assets"), state.active_workspace == 1, header_ws_width * s, header_switch_height * s, pal)) {
+        app.set_workspace(state.active_workspace == 0 ? 1 : 0);
+    }
+    hint(tr("切换偏移分析工作台 / 本地静态资产提取器", "Switch between Offset Analysis and Local Static Asset Sync"));
+    ImGui::SetCursorPos(ImVec2(rail + header_lang_offset * s, switch_y));
+    if (segmented_two("##lang_seg", "中文", "English", language == Language::English, header_lang_width * s, header_switch_height * s, pal)) {
         app.set_language(language == Language::Chinese ? Language::English : Language::Chinese);
     }
-    ImGui::SetCursorPos(ImVec2(rail + 186.f * s, (header_height - 32.f) * 0.5f * s));
-    if (segmented_two("##glass_seg", tr("亚克力", "Acrylic"), tr("磨砂暗", "Frosted"), !state.glass_acrylic, 164.f * s, 32.f * s, pal)) {
+    ImGui::SetCursorPos(ImVec2(rail + header_glass_offset * s, switch_y));
+    if (segmented_two("##glass_seg", tr("亚克力", "Acrylic"), tr("磨砂暗", "Frosted"), !state.glass_acrylic, header_glass_width * s, header_switch_height * s, pal)) {
         app.set_glass_acrylic(!state.glass_acrylic);
     }
     hint(tr("切换通透亚克力毛玻璃 / 深色磨砂", "Toggle translucent Acrylic glass / deep frosted dark"));
@@ -890,6 +901,345 @@ bool view_tab(const char* label, bool selected) {
                        label, selected ? text : lerp_col(muted, text, t), 1.f, selected);
     return clicked;
 }
+
+std::string short_path_label(const fs::path& p, const char* empty_fallback) {
+    if (p.empty()) return empty_fallback;
+    const auto full = utf8(p.wstring());
+    if (full.size() <= 38) return full;
+    return "…" + full.substr(full.size() - 35);
+}
+
+void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette& pal, HWND window, ImVec2 origin, ImVec2 size, float x, float width) {
+    const float s = density;
+    auto* draw = ImGui::GetWindowDrawList();
+    const auto& report = state.asset_report;
+
+    static const AssetScanReport* last_report{};
+    static std::unordered_set<std::string> selected_heroes;
+    static std::unordered_set<std::string> selected_maps;
+    static char hero_search[96]{};
+    static char map_search[96]{};
+    static bool heroes_new_only{false};
+    static bool maps_new_only{false};
+    static bool overwrite_existing{false};
+
+    if (last_report != report.get()) {
+        last_report = report.get();
+        selected_heroes.clear();
+        selected_maps.clear();
+        if (report && report->ok) {
+            for (const auto& h : report->heroes) if (h.is_new) selected_heroes.insert(h.slug);
+            for (const auto& m : report->maps) if (m.is_new) selected_maps.insert(m.hex_id);
+        }
+    }
+
+    // Header
+    ImGui::SetCursorPos(ImVec2(x, (header_height + 16.f) * s));
+    heading(tr("本地静态资产提取（Heroes / Ability Icons / Maps）", "Local Static Asset Sync (Heroes / Ability Icons / Maps)"), 19.f, text);
+
+    // KPI Strip
+    const float kpi_y = origin.y + (header_height + 48.f) * s;
+    const float kpi_h = 68.f * s, kpi_gap = 12.f * s;
+    const float kpi_w = (width - kpi_gap * 3.f) * 0.25f;
+    const std::string build_val = report && report->build_version ? std::to_string(report->build_version) : "—";
+    const std::string build_sub = report && !report->client_version.empty() ? report->client_version : tr("点击扫描检测客户端", "Click Scan to detect");
+    const std::string hero_val = report && report->ok ? (std::to_string(report->hero_new_count) + " / " + std::to_string(report->hero_total)) : "—";
+    const std::string map_val = report && report->ok ? (std::to_string(report->map_new_count) + " / " + std::to_string(report->map_total)) : "—";
+    const std::string crypto_val = !report ? "—"
+        : report->crypto_status == "built-in" ? tr("内置支持", "Built-in")
+        : report->crypto_status == "override" ? tr("PE 密钥覆盖", "PE Override")
+        : report->crypto_status == "unsupported-build" ? tr("需 Day-0 密钥", "Needs Override")
+        : tr("异常", "Error");
+    const ImVec4 crypto_col = !report ? muted
+        : report->crypto_status == "built-in" ? emerald
+        : report->crypto_status == "override" ? amber : accent;
+
+    draw_kpi_card(draw, ImVec2(origin.x + x, kpi_y), ImVec2(origin.x + x + kpi_w, kpi_y + kpi_h),
+                  tr("客户端构建", "CLIENT BUILD"), build_val, build_sub, text, text_soft, pal);
+    draw_kpi_card(draw, ImVec2(origin.x + x + (kpi_w + kpi_gap), kpi_y), ImVec2(origin.x + x + kpi_w * 2.f + kpi_gap, kpi_y + kpi_h),
+                  tr("英雄缺项 / 总数", "HEROES NEW / TOTAL"), hero_val,
+                  tr("头像 + 技能图标 + 脚手架", "Avatars + abilities + scaffold"), report && report->hero_new_count > 0 ? amber : emerald, accent, pal);
+    draw_kpi_card(draw, ImVec2(origin.x + x + (kpi_w + kpi_gap) * 2.f, kpi_y), ImVec2(origin.x + x + kpi_w * 3.f + kpi_gap * 2.f, kpi_y + kpi_h),
+                  tr("地图缺项 / 总数", "MAPS NEW / TOTAL"), map_val,
+                  tr("MSTU LOS 碰撞 .tri", "MSTU LOS collision .tri"), report && report->map_new_count > 0 ? amber : emerald, emerald, pal);
+    draw_kpi_card(draw, ImVec2(origin.x + x + (kpi_w + kpi_gap) * 3.f, kpi_y), ImVec2(origin.x + x + width, kpi_y + kpi_h),
+                  tr("CMF 密钥状态", "CMF CRYPTO"), crypto_val,
+                  state.cmf_override_path.empty() ? tr("未加载外部覆盖", "No override file") : utf8(state.cmf_override_path.filename().wstring()),
+                  crypto_col, crypto_col, pal);
+
+    // Progress Bar when Busy
+    if (state.busy) {
+        const float py = kpi_y + kpi_h + 6.f * s;
+        const ImVec2 p0(origin.x + x, py), p1(origin.x + x + width, py + 3.5f * s);
+        draw->AddRectFilled(p0, p1, col(ImVec4(1, 1, 1, 0.08f)), 2.f * s);
+        const float fill_w = width * std::clamp(state.progress, 0.04f, 1.f);
+        add_rounded_gradient_v(draw, p0, ImVec2(p0.x + fill_w, p1.y), col(accent_hover), col(accent), 2.f * s);
+    }
+
+    // Config Glass Card (paths + scan button)
+    const float cfg_y = (header_height + 130.f) * s;
+    const float cfg_h = 92.f * s;
+    const ImVec2 cp0(origin.x + x, origin.y + cfg_y);
+    const ImVec2 cp1(cp0.x + width, cp0.y + cfg_h);
+    draw_glass_panel(draw, cp0, cp1, 14.f * s, pal.card, pal.border_strong, true);
+
+    ImGui::SetCursorPos(ImVec2(x, cfg_y));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::BeginChild("##asset_cfg", ImVec2(width, cfg_h), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::BeginDisabled(state.busy);
+
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const float scan_w = 132.f * s;
+    const float path_w = (avail - scan_w - 16.f * s) * 0.5f;
+
+    if (glass_button((std::string(tr("OW 客户端: ", "OW Client: ")) + short_path_label(state.ow_client_dir, tr("未选择", "Select…")) + "###ow_dir").c_str(),
+                     ImVec2(path_w, 30.f * s), pal, ButtonStyle::Neutral)) {
+        if (auto p = choose_folder(window, tr("选择本地 Overwatch 安装目录", "Choose local Overwatch installation folder")); !p.empty())
+            app.set_ow_client_dir(p);
+    }
+    hint(utf8(state.ow_client_dir.wstring()));
+    ImGui::SameLine();
+    if (glass_button((std::string(tr("UN 资产目录: ", "UN Assets: ")) + short_path_label(state.un_assets_dir, tr("未选择", "Select…")) + "###assets_dir").c_str(),
+                     ImVec2(path_w, 30.f * s), pal, ButtonStyle::Neutral)) {
+        if (auto p = choose_folder(window, tr("选择 UN assets 目录", "Choose UN assets directory")); !p.empty())
+            app.set_un_assets_dir(p);
+    }
+    hint(utf8(state.un_assets_dir.wstring()));
+    ImGui::SameLine();
+    if (glass_button(tr("扫描差异##asset_scan", "Scan Diff##asset_scan"), ImVec2(scan_w, 30.f * s), pal, ButtonStyle::Primary)) {
+        app.scan_assets();
+    }
+
+    // Row 2: CMF override + Extra keyring + Import from PE + Overwrite toggle
+    const float small_btn_w = std::min(220.f * s, avail * 0.28f);
+    if (glass_button((std::string(tr("CMF 覆盖: ", "CMF Override: ")) + short_path_label(state.cmf_override_path, tr("自动/内置", "Built-in")) + "###cmf_file").c_str(),
+                     ImVec2(small_btn_w, 28.f * s), pal, ButtonStyle::Neutral)) {
+        if (auto p = choose_filtered_file(window, L"CMF Override JSON\0*.json\0All files\0*.*\0", tr("选择 cmf_override.json", "Select cmf_override.json"), state.output); !p.empty())
+            app.set_cmf_override_path(p);
+    }
+    hint(state.cmf_override_path.empty() ? tr("Day-0 新版本可加载由 PE 分析导出的 cmf_override.json", "Load PE-exported cmf_override.json for Day-0 builds") : utf8(state.cmf_override_path.wstring()));
+    ImGui::SameLine();
+    if (glass_button((std::string(tr("Keyring: ", "Keyring: ")) + short_path_label(state.extra_keyring_path, tr("无额外密钥", "None")) + "###kr_file").c_str(),
+                     ImVec2(small_btn_w * 0.85f, 28.f * s), pal, ButtonStyle::Neutral)) {
+        if (auto p = choose_filtered_file(window, L"Keyring text\0*.txt;*.keyring\0All files\0*.*\0", tr("选择额外 TACT Keyring 文件", "Select extra TACT keyring file"), state.output); !p.empty())
+            app.set_extra_keyring_path(p);
+    }
+    if (state.result && state.result->cmf.valid) {
+        ImGui::SameLine();
+        if (glass_button(tr("从当前 PE 导出 CMF##pe_cmf", "Export PE CMF##pe_cmf"), ImVec2(146.f * s, 28.f * s), pal, ButtonStyle::OutlineAccent)) {
+            app.export_cmf_override_from_result();
+        }
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox(tr("覆盖已有文件", "Overwrite existing"), &overwrite_existing);
+
+    ImGui::EndDisabled();
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    // Main Diff Workspace Area
+    const float body_y = cfg_y + cfg_h + 12.f * s;
+    const float body_h = size.y - body_y - 62.f * s;
+
+    if (!report || !report->ok) {
+        const ImVec2 hp0(origin.x + x, origin.y + body_y);
+        const ImVec2 hp1(hp0.x + width, hp0.y + body_h);
+        draw_glass_panel(draw, hp0, hp1, 16.f * s, pal.card, pal.border_strong, true);
+        ImGui::SetCursorPos(ImVec2(x + 28.f * s, body_y + 28.f * s));
+        if (report && !report->ok) {
+            heading(tr("无法打开本地 Overwatch CASC", "Unable to open local Overwatch CASC"), 17.f, accent);
+            ImGui::SetCursorPosX(x + 28.f * s);
+            ImGui::PushTextWrapPos(x + width - 28.f * s);
+            ImGui::TextColored(text_soft, "%s", report->error.c_str());
+            if (report->crypto_status == "unsupported-build") {
+                ImGui::Dummy(ImVec2(0, 8.f * s));
+                ImGui::SetCursorPosX(x + 28.f * s);
+                ImGui::TextColored(amber, "%s", tr("提示：请先在「偏移分析」页连接 DMA 导出当日 PE 或载入脱壳 PE，系统会自动生成 cmf_override.json 并回填此处，无需等待 OWLib 上游更新。",
+                                                   "Tip: Dump or analyze today's unpacked Overwatch PE in the Offsets tab to auto-generate cmf_override.json—no need to wait for upstream OWLib."));
+            }
+            ImGui::PopTextWrapPos();
+        } else {
+            heading(tr("点击上方「扫描差异」检测新增英雄与地图", "Click Scan Diff above to detect new heroes & maps"), 17.f, text);
+            ImGui::SetCursorPosX(x + 28.f * s);
+            ImGui::TextColored(text_soft, "%s", tr("• 英雄：提取 256×256 UI/Overlay 头像 + 全部技能/专长 PNG + GameData/AbilityIcons C++ 脚手架\n• 地图：直接从 CASC .00C MSTU 编译 Embree LOS 碰撞 .tri（无需 Python 或中间文件）",
+                                                   "- Heroes: 256x256 UI/Overlay avatars + all ability/perk PNGs + GameData/AbilityIcons C++ scaffold\n- Maps: direct in-memory CASC .00C MSTU -> Embree LOS .tri (zero Python or temp staging)"));
+        }
+    } else {
+        const float gap = 14.f * s;
+        const float left_w = width * 0.50f - gap * 0.5f;
+        const float right_w = width - left_w - gap;
+
+        // Left Panel: Heroes
+        const ImVec2 lp0(origin.x + x, origin.y + body_y);
+        const ImVec2 lp1(lp0.x + left_w, lp0.y + body_h);
+        draw_glass_panel(draw, lp0, lp1, 16.f * s, pal.card, pal.border_strong, true);
+        ImGui::SetCursorPos(ImVec2(x, body_y));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+        ImGui::BeginChild("##hero_diff_panel", ImVec2(left_w, body_h), ImGuiChildFlags_AlwaysUseWindowPadding);
+        heading(tr("英雄与技能图标", "Heroes & Ability Icons"), 15.f, text);
+        ImGui::SetNextItemWidth(std::max(110.f * s, ImGui::GetContentRegionAvail().x - 196.f * s));
+        ImGui::InputTextWithHint("##h_search", tr("搜索英雄名 / slug…", "Search hero / slug…"), hero_search, sizeof(hero_search));
+        ImGui::SameLine();
+        ImGui::Checkbox(tr("仅缺项##h_new", "New##h_new"), &heroes_new_only);
+        ImGui::SameLine();
+        if (ImGui::SmallButton(tr("全选缺项##h_sel", "Sel New##h_sel"))) {
+            selected_heroes.clear();
+            for (const auto& h : report->heroes) if (h.is_new) selected_heroes.insert(h.slug);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(tr("清空##h_clr", "Clear##h_clr"))) selected_heroes.clear();
+
+        const std::string hq = to_lower_ascii(hero_search);
+        if (ImGui::BeginTable("##tbl_heroes", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp, ImVec2(0, 0))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("##chk", ImGuiTableColumnFlags_WidthFixed, 28.f * s);
+            ImGui::TableSetupColumn(tr("英雄", "Hero"), ImGuiTableColumnFlags_WidthStretch, 1.35f);
+            ImGui::TableSetupColumn("ID / Slug", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            ImGui::TableSetupColumn(tr("状态", "State"), ImGuiTableColumnFlags_WidthFixed, 96.f * s);
+            ImGui::TableHeadersRow();
+            for (size_t i = 0; i < report->heroes.size(); ++i) {
+                const auto& h = report->heroes[i];
+                if (heroes_new_only && !h.is_new) continue;
+                if (!hq.empty()) {
+                    const auto hay = to_lower_ascii(h.name + " " + h.zh_name + " " + h.slug + " " + h.hero_low_hex);
+                    if (hay.find(hq) == std::string::npos) continue;
+                }
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::TableNextRow(0, 28.f * s);
+                ImGui::TableSetColumnIndex(0);
+                bool checked = selected_heroes.contains(h.slug);
+                if (ImGui::Checkbox("##hc", &checked)) {
+                    if (checked) selected_heroes.insert(h.slug); else selected_heroes.erase(h.slug);
+                }
+                ImGui::TableSetColumnIndex(1);
+                const std::string label = h.zh_name.empty() ? h.name : (h.name + " · " + h.zh_name);
+                ImGui::TextColored(h.is_new ? text : text_soft, "%s", label.c_str());
+                ImGui::TableSetColumnIndex(2);
+                ImGui::PushFont(mono, 12.5f);
+                ImGui::TextColored(muted, "%s  %s", h.hero_low_hex.c_str(), h.slug.c_str());
+                ImGui::PopFont();
+                ImGui::TableSetColumnIndex(3);
+                const std::string st = (!h.has_avatar || !h.has_overlay) ? tr("缺头像", "No Avatar")
+                    : h.ability_missing > 0 ? (std::string(tr("缺 ", "Miss ")) + std::to_string(h.ability_missing) + tr(" 技能", " abil"))
+                    : tr("完整", "Complete");
+                const ImVec4 sc = (!h.has_avatar || !h.has_overlay) ? accent : (h.ability_missing > 0 ? amber : emerald);
+                ImGui::TextColored(sc, "%s", st.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        // Right Panel: Maps
+        const float rx = x + left_w + gap;
+        const ImVec2 rp0(origin.x + rx, origin.y + body_y);
+        const ImVec2 rp1(rp0.x + right_w, rp0.y + body_h);
+        draw_glass_panel(draw, rp0, rp1, 16.f * s, pal.card, pal.border_strong, true);
+        ImGui::SetCursorPos(ImVec2(rx, body_y));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+        ImGui::BeginChild("##map_diff_panel", ImVec2(right_w, body_h), ImGuiChildFlags_AlwaysUseWindowPadding);
+        heading(tr("地图碰撞网格 (.tri)", "Map Collision Meshes (.tri)"), 15.f, text);
+        ImGui::SetNextItemWidth(std::max(110.f * s, ImGui::GetContentRegionAvail().x - 196.f * s));
+        ImGui::InputTextWithHint("##m_search", tr("搜索地图名 / HEX4…", "Search map / HEX4…"), map_search, sizeof(map_search));
+        ImGui::SameLine();
+        ImGui::Checkbox(tr("仅新增##m_new", "New##m_new"), &maps_new_only);
+        ImGui::SameLine();
+        if (ImGui::SmallButton(tr("全选新增##m_sel", "Sel New##m_sel"))) {
+            selected_maps.clear();
+            for (const auto& m : report->maps) if (m.is_new) selected_maps.insert(m.hex_id);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(tr("清空##m_clr", "Clear##m_clr"))) selected_maps.clear();
+
+        const std::string mq = to_lower_ascii(map_search);
+        if (ImGui::BeginTable("##tbl_maps", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp, ImVec2(0, 0))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("##mchk", ImGuiTableColumnFlags_WidthFixed, 28.f * s);
+            ImGui::TableSetupColumn("HEX", ImGuiTableColumnFlags_WidthFixed, 54.f * s);
+            ImGui::TableSetupColumn(tr("地图", "Map"), ImGuiTableColumnFlags_WidthStretch, 1.5f);
+            ImGui::TableSetupColumn(tr("状态", "State"), ImGuiTableColumnFlags_WidthFixed, 72.f * s);
+            ImGui::TableHeadersRow();
+            for (size_t i = 0; i < report->maps.size(); ++i) {
+                const auto& m = report->maps[i];
+                if (maps_new_only && !m.is_new) continue;
+                if (!mq.empty()) {
+                    const auto hay = to_lower_ascii(m.hex_id + " " + m.name + " " + m.mode + " " + m.tri_filename);
+                    if (hay.find(mq) == std::string::npos) continue;
+                }
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::TableNextRow(0, 28.f * s);
+                ImGui::TableSetColumnIndex(0);
+                bool checked = selected_maps.contains(m.hex_id);
+                if (ImGui::Checkbox("##mc", &checked)) {
+                    if (checked) selected_maps.insert(m.hex_id); else selected_maps.erase(m.hex_id);
+                }
+                ImGui::TableSetColumnIndex(1);
+                ImGui::PushFont(mono, 12.5f);
+                ImGui::TextColored(m.is_new ? amber : muted, "%s", m.hex_id.c_str());
+                ImGui::PopFont();
+                ImGui::TableSetColumnIndex(2);
+                ImGui::TextColored(m.is_new ? text : text_soft, "%s", m.name.c_str());
+                hint(m.tri_filename + " (" + m.mode + ")");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::TextColored(m.is_new ? accent : emerald, "%s", m.is_new ? tr("缺失", "Missing") : tr("已存在", "Ready"));
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    // Bottom Action Bar
+    ImGui::SetCursorPos(ImVec2(x, size.y - 48.f * s));
+    const bool has_ok_report = report && report->ok;
+    ImGui::BeginDisabled(state.busy || !has_ok_report);
+    if (glass_button(tr("一键提取全部新增##sync_new", "Sync All New##sync_new"), ImVec2(148.f * s, 32.f * s), pal, ButtonStyle::Primary)) {
+        AssetSyncRequest req;
+        req.heroes_filter = "new";
+        req.maps_filter = "new";
+        req.overwrite = overwrite_existing;
+        app.sync_assets(std::move(req));
+    }
+    ImGui::SameLine();
+    const bool any_selected = !selected_heroes.empty() || !selected_maps.empty();
+    ImGui::BeginDisabled(!any_selected);
+    const std::string sel_btn = std::string(tr("提取所选 (", "Sync Selected (")) +
+        std::to_string(selected_heroes.size()) + "H / " + std::to_string(selected_maps.size()) + "M)##sync_sel";
+    if (glass_button(sel_btn.c_str(), ImVec2(168.f * s, 32.f * s), pal, ButtonStyle::OutlineAccent)) {
+        auto join_set = [](const std::unordered_set<std::string>& items) -> std::string {
+            if (items.empty()) return "none";
+            std::string joined;
+            for (const auto& item : items) {
+                if (!joined.empty()) joined.push_back(',');
+                joined += item;
+            }
+            return joined;
+        };
+        AssetSyncRequest req;
+        req.heroes_filter = join_set(selected_heroes);
+        req.maps_filter = join_set(selected_maps);
+        req.overwrite = overwrite_existing;
+        app.sync_assets(std::move(req));
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+
+    if (!state.last_scaffold_hpp.empty() && fs::exists(state.last_scaffold_hpp)) {
+        ImGui::SameLine();
+        if (glass_button(tr("打开脚手架 .hpp##open_scaf", "Open Scaffold .hpp##open_scaf"), ImVec2(144.f * s, 32.f * s), pal, ButtonStyle::OutlineGreen)) {
+            ShellExecuteW(window, L"open", state.last_scaffold_hpp.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        hint(utf8(state.last_scaffold_hpp.wstring()));
+    }
+    if (!state.un_assets_dir.empty() && fs::exists(state.un_assets_dir)) {
+        ImGui::SameLine();
+        if (glass_button(tr("打开资产目录##open_assets", "Open Assets##open_assets"), ImVec2(114.f * s, 32.f * s), pal, ButtonStyle::Neutral)) {
+            ShellExecuteW(window, L"open", state.un_assets_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    }
+}
 } // namespace
 
 void release_ui_assets() {
@@ -1031,6 +1381,12 @@ void draw_ui(App& app, void* handle) {
     const float x = (sidebar_width + 20.f) * s;
     const float width = size.x - x - 20.f * s;
     auto* draw = ImGui::GetWindowDrawList();
+
+    if (state.active_workspace == 1) {
+        draw_assets_workspace(app, state, pal, window, origin, size, x, width);
+        ImGui::End();
+        return;
+    }
 
     // Workspace Header & KPI Strip (clean, no redundant subtext or banners)
     ImGui::SetCursorPos(ImVec2(x, (header_height + 16.f) * s));

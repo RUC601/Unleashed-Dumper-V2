@@ -10,7 +10,8 @@ if(MSVC)
 endif()
 
 add_library(dumper_core STATIC
-    src/image.cpp src/scan.cpp src/report.cpp src/dma.cpp src/version.cpp src/text.cpp)
+    src/image.cpp src/scan.cpp src/report.cpp src/dma.cpp src/version.cpp src/text.cpp
+    src/cmf_crypto.cpp src/asset_sync.cpp)
 target_include_directories(dumper_core PUBLIC src)
 target_include_directories(dumper_core SYSTEM PRIVATE
     vendor/rapidjson vendor/capstone/include vendor/vmm)

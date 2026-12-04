@@ -24,6 +24,11 @@ if (Test-Path -LiteralPath $package) { throw 'Package destination already exists
 New-Item -ItemType Directory -Path $package -Force | Out-Null
 foreach ($name in $required) { Copy-Item -LiteralPath (Join-Path $release $name) -Destination $package }
 foreach ($name in @('assets','licenses')) { Copy-Item -LiteralPath (Join-Path $release $name) -Destination $package -Recurse }
+$assetSyncDir = Join-Path $release 'tools\asset-sync'
+if (Test-Path -LiteralPath (Join-Path $assetSyncDir 'UnleashedAssetSync.exe') -PathType Leaf) {
+    New-Item -ItemType Directory -Path (Join-Path $package 'tools') -Force | Out-Null
+    Copy-Item -LiteralPath $assetSyncDir -Destination (Join-Path $package 'tools\asset-sync') -Recurse
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'verify-package.ps1') -Destination $package
 $readme = Join-Path $PSScriptRoot '../../docs/unleashed-dumper/PORTABLE_README.zh-en.txt'
 Copy-Item -LiteralPath $readme -Destination (Join-Path $package 'README.txt')

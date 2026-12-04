@@ -79,11 +79,21 @@ struct Field {
     bool hidden{};
     std::vector<Evidence> evidence;
 };
-inline constexpr std::array<const char*, 11> checklist_groups{{
+inline constexpr std::array<const char*, 13> checklist_groups{{
     "1. Game Resolution", "2. Direct Viewport", "3. Overlay Canvas", "4. Camera", "5. Input",
     "6. Entity Discovery", "7. Crypto & Context", "8. Native Settings", "9. Artifact Identity",
-    "UniCore Raycast", "Skill / Ammo / Reload"}};
+    "UniCore Raycast", "Skill / Ammo / Reload", "Domino Static Collision", "CASC / Asset Crypto"}};
 std::string checklist_group(const Field& field);
+struct CmfCryptoExtract {
+    bool valid{};
+    uint32_t build_version{};
+    uint64_t keytable_rva{};
+    std::string keytable_hex;
+    std::array<uint64_t, 4> anchor_rvas{};
+    std::array<uint64_t, 4> lea_rvas{};
+    size_t hit_count{};
+    std::string note;
+};
 struct Recipe {
     std::string id, name, body, note;
     Status status{Status::Missing};
@@ -95,6 +105,7 @@ struct Result {
     uint32_t timestamp{}, image_size{};
     uint64_t code_valid{}, code_total{};
     bool cancelled{};
+    CmfCryptoExtract cmf;
     std::vector<Field> fields;
     std::vector<Recipe> recipes;
     std::vector<std::string> notes;
@@ -103,6 +114,11 @@ struct Result {
     size_t located_count() const;
     size_t candidate_count() const;
 };
+
+CmfCryptoExtract extract_cmf_crypto(const Image& image, std::stop_token stop = {});
+uint32_t parse_build_number(const std::string& version);
+std::string cmf_override_json(const CmfCryptoExtract& cmf, uint32_t build_version_override = 0);
+fs::path save_cmf_override(const CmfCryptoExtract& cmf, const fs::path& dir, uint32_t build_version_override = 0);
 
 Result scan(const Image& image, const fs::path& rules, const fs::path& runtime,
             const std::string& region, std::stop_token stop = {}, const Progress& progress = {});

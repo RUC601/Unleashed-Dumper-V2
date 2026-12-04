@@ -1,4 +1,5 @@
 #include "dumper.hpp"
+#include "asset_sync.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -235,10 +236,72 @@ void verify_server_profile(const std::string& region, const ud::Result& r, const
         check(fld.status == ud::Status::Unsupported && !fld.value.has_value(), region + "_" + id + "_unsupported");
     }
 
-    // Transparent reconciliation output & zero CJK in English & zero visibility-array
+    // Track 2 Domino Static Collision: all fields strictly Candidate, corroborated where dual-source, ZERO leakage into offsets.generated.hpp
+    const uint64_t expected_dm_world_raycast = is_cn ? 0x3312500ULL : is_world ? 0x2CF2E90ULL : 0x32FD960ULL;
+    const uint64_t expected_dm_world_table = is_cn ? 0x550CFC0ULL : is_world ? 0x42DC880ULL : 0x47D2110ULL;
+    const uint64_t expected_dm_world_xor = is_world ? 0x4E01613B45953AD2ULL : 0xBEF1EFCE75B0D004ULL;
+    const uint64_t expected_dm_world_add = is_world ? 0xAA7D5553A434DA08ULL : 0x5C9626401B39A7EFULL;
+    const uint64_t expected_dm_bp_raycast = is_cn ? 0x330B510ULL : is_world ? 0x2CEBEA0ULL : 0x32F6970ULL;
+    const uint64_t expected_dm_shape_dispatch = is_cn ? 0x3306E00ULL : is_world ? 0x2CE7790ULL : 0x32F2260ULL;
+    const uint64_t expected_dm_trimesh_wrap = is_cn ? 0x32FCDD0ULL : is_world ? 0x2CDD760ULL : 0x32E8230ULL;
+    const uint64_t expected_dm_trimesh_core = is_cn ? 0x32FCDF0ULL : is_world ? 0x2CDD780ULL : 0x32E8250ULL;
+    for (const auto& [id, expected] : std::initializer_list<std::pair<const char*, uint64_t>>{
+             {"dm_world_raycast_rva", expected_dm_world_raycast},
+             {"dm_world_table_rva", expected_dm_world_table},
+             {"dm_world_xor", expected_dm_world_xor},
+             {"dm_world_add", expected_dm_world_add},
+             {"dm_world_index_offset", 0x31F8},
+             {"dm_world_broadphase_offset", 0x1B0},
+             {"dm_broadphase_raycast_rva", expected_dm_bp_raycast},
+             {"dm_world_fixtures_offset", 0x2B8},
+             {"dm_shape_dispatch_rva", expected_dm_shape_dispatch},
+             {"dm_world_trimesh_array_offset", 0x318},
+             {"dm_world_polytope_array_offset", 0x300},
+             {"dm_world_capsule_array_offset", 0x2E8},
+             {"dm_world_sphere_array_offset", 0x2D0},
+             {"dm_trimesh_raycast_wrapper_rva", expected_dm_trimesh_wrap},
+             {"dm_trimesh_raycast_rva", expected_dm_trimesh_core},
+             {"dm_trimesh_bvh_nodes_offset", 0x20},
+             {"dm_trimesh_bvh_mask_offset", 0x1C},
+             {"dm_trimesh_triangles_offset", 0x30},
+             {"dm_trimesh_tri_mask_offset", 0x1C},
+             {"dm_trimesh_vertices_offset", 0x28},
+         }) {
+        const auto& fld = field_of(r, id);
+        check(fld.status == ud::Status::Candidate && fld.value == expected, region + "_" + id);
+        check(hpp.find(" " + fld.name + " =") == std::string::npos, region + "_" + id + "_not_in_header");
+    }
+    for (const auto* corr_id : {
+             "dm_world_raycast_rva", "dm_world_table_rva", "dm_world_xor", "dm_world_add",
+             "dm_shape_dispatch_rva", "dm_trimesh_raycast_wrapper_rva", "dm_trimesh_raycast_rva",
+             "dm_trimesh_bvh_mask_offset"}) {
+        const auto& fld = field_of(r, corr_id);
+        check(fld.corroboration == ud::CorroborationStatus::VerifiedStatic &&
+              fld.tri_state.static_state == "verified_static" &&
+              fld.tri_state.live_state == "not_executed",
+              region + "_" + corr_id + "_verified_static");
+    }
+    for (const auto& fld : r.fields) {
+        if (fld.group == "domino static collision") {
+            check(fld.status != ud::Status::Located && hpp.find(" " + fld.name + " =") == std::string::npos,
+                  region + "_domino_group_never_exported_" + fld.id);
+        }
+    }
+    const auto& dm_recipe = recipe_of(r, "decode_domino_world");
+    check(dm_recipe.status == ud::Status::Candidate &&
+          dm_recipe.body.find(ud::hex(expected_dm_world_table)) != std::string::npos &&
+          dm_recipe.body.find(ud::hex(expected_dm_world_xor)) != std::string::npos &&
+          dm_recipe.body.find(ud::hex(expected_dm_world_add)) != std::string::npos &&
+          dm_recipe.body.find("0x318") != std::string::npos &&
+          dm_recipe.body.find("0x1C") != std::string::npos,
+          region + "_decode_domino_world_expanded");
+
+    // Transparent reconciliation output & zero CJK in English (both UN_UPDATE.md and forum.txt) & zero visibility-array
     const auto en_md = ud::engineering_text(r, ud::Language::English);
     const auto zh_md = ud::engineering_text(r, ud::Language::Chinese);
-    check(!has_cjk(en_md), region + "_english_zero_cjk");
+    const auto forum = ud::forum_text(r);
+    check(!has_cjk(en_md) && en_md.find("\\u") == std::string::npos, region + "_english_zero_cjk");
+    check(!has_cjk(forum) && forum.find("\\u") == std::string::npos, region + "_forum_zero_cjk");
     for (const auto* group : ud::checklist_groups) {
         check(en_md.find(group) != std::string::npos && zh_md.find(group) != std::string::npos,
               region + "_checklist_group_" + std::string(group));
@@ -735,7 +798,7 @@ int wmain(int argc, wchar_t** argv) {
             const auto captured = ud::scan(ud::Image::load(cn_capture), rules, runtime, "CN");
             bool same = captured.fields.size() == cn_res.fields.size();
             for (const auto& f : cn_res.fields) {
-                if (f.anchor_layer.find("data_string_ref") != std::string::npos) continue;
+                if (f.anchor_layer.find("data_string_ref") != std::string::npos || f.anchor_layer == "layer1:cmf_signedmod512") continue;
                 const auto* other = captured.field(f.id);
                 same = same && other && f.value == other->value && f.text == other->text && f.status == other->status;
             }
@@ -791,6 +854,76 @@ int wmain(int argc, wchar_t** argv) {
                   "layer4_corroboration_conflict_clears_secondary");
             check(ud::reference_header(res).find("clientGameRva") == std::string::npos,
                   "layer4_conflict_excluded_from_header");
+        }
+
+        // 5b. Track 2 Domino Static Collision orthogonal mutations (dynamic key update, corroboration conflict, opcode change, call-graph conflict)
+        {
+            // (a) Mutate dmWorldXor in BOTH primary and secondary -> dynamic extraction updates recipe with new XOR constant
+            auto xor_both = cn_img;
+            const auto& pri_xor = field_of(cn_res, "dm_world_xor");
+            const auto& sec_xor = field_of(cn_res, "dm_world_xor_secondary");
+            const auto pri_movabs = std::find_if(pri_xor.evidence.begin(), pri_xor.evidence.end(),
+                [](const ud::Evidence& e) { return e.instruction.starts_with("movabs "); });
+            const auto sec_movabs = std::find_if(sec_xor.evidence.begin(), sec_xor.evidence.end(),
+                [](const ud::Evidence& e) { return e.instruction.starts_with("movabs "); });
+            check(pri_movabs != pri_xor.evidence.end() && sec_movabs != sec_xor.evidence.end(), "domino_xor_movabs_evidence");
+            const uint64_t new_xor = 0xCAFEBABE11223344ULL;
+            size_t off{};
+            auto& b1 = section_bytes(xor_both, pri_movabs->rva, 10, off);
+            std::memcpy(b1.data() + off + 2, &new_xor, sizeof(new_xor));
+            auto& b2 = section_bytes(xor_both, sec_movabs->rva, 10, off);
+            std::memcpy(b2.data() + off + 2, &new_xor, sizeof(new_xor));
+            const auto updated = ud::scan(xor_both, rules, runtime, "CN");
+            check(value_of(updated, "dm_world_xor") == new_xor &&
+                  field_of(updated, "dm_world_xor").status == ud::Status::Candidate &&
+                  field_of(updated, "dm_world_xor").corroboration == ud::CorroborationStatus::VerifiedStatic &&
+                  recipe_of(updated, "decode_domino_world").body.find(ud::hex(new_xor)) != std::string::npos,
+                  "domino_xor_dual_mutation_updates_recipe");
+
+            // (b) Mutate dmWorldXor in ONLY secondary -> Layer 4 corroboration conflict clears both & suppresses recipe (zero baseline fallback)
+            auto xor_conflict = cn_img;
+            auto& bc = section_bytes(xor_conflict, sec_movabs->rva, 10, off);
+            std::memcpy(bc.data() + off + 2, &new_xor, sizeof(new_xor));
+            const auto cres = ud::scan(xor_conflict, rules, runtime, "CN");
+            check(field_of(cres, "dm_world_xor").status == ud::Status::Ambiguous &&
+                  field_of(cres, "dm_world_xor").corroboration == ud::CorroborationStatus::Conflict &&
+                  !field_of(cres, "dm_world_xor").value.has_value() &&
+                  field_of(cres, "dm_world_xor_secondary").status == ud::Status::Ambiguous &&
+                  !field_of(cres, "dm_world_xor_secondary").value.has_value() &&
+                  recipe_of(cres, "decode_domino_world").status == ud::Status::Unsupported &&
+                  recipe_of(cres, "decode_domino_world").body.empty(),
+                  "domino_xor_corroboration_conflict_clears_without_baseline");
+
+            // (c) Mutate add rdi, rax (48 03 F8 -> 48 2B F8 sub rdi, rax) inside dmWorld_RayCast -> skeleton fails closed
+            auto bad_op = cn_img;
+            const auto add_ev = std::find_if(pri_xor.evidence.begin(), pri_xor.evidence.end(),
+                [](const ud::Evidence& e) { return e.instruction.starts_with("add "); });
+            check(add_ev != pri_xor.evidence.end(), "domino_world_add_opcode_evidence");
+            auto& op_bytes = section_bytes(bad_op, add_ev->rva, 3, off);
+            check(op_bytes[off] == 0x48 && op_bytes[off + 1] == 0x03 && op_bytes[off + 2] == 0xF8, "domino_world_add_bytes");
+            op_bytes[off + 1] = 0x2B; // add -> sub
+            const auto op_res = ud::scan(bad_op, rules, runtime, "CN");
+            check(!field_of(op_res, "dm_world_table_rva").value.has_value() &&
+                  !field_of(op_res, "dm_world_xor").value.has_value() &&
+                  !field_of(op_res, "dm_world_add").value.has_value() &&
+                  recipe_of(op_res, "decode_domino_world").body.empty(),
+                  "domino_world_opcode_mutation_fails_closed");
+
+            // (d) Break dmBroadPhase_LeafCallback -> dmShape_Dispatch CALL target -> Layer 4 conflict cascades to dmShapeDispatchRva & dmWorldRayCastRva
+            auto bad_cg = cn_img;
+            const auto& cg_disp = field_of(cn_res, "dm_shape_dispatch_from_callgraph_rva");
+            check(!cg_disp.evidence.empty(), "domino_callgraph_dispatch_evidence");
+            const uint64_t call_rva = cg_disp.evidence.front().rva;
+            auto& call_bytes = section_bytes(bad_cg, call_rva, 5, off);
+            check(call_bytes[off] == 0xE8, "domino_callgraph_dispatch_call_byte");
+            write_rel32(call_bytes, off + 1, static_cast<uint32_t>(call_rva), static_cast<uint32_t>(*cg_disp.value + 0x10), 5);
+            const auto cg_res = ud::scan(bad_cg, rules, runtime, "CN");
+            check(field_of(cg_res, "dm_shape_dispatch_rva").status == ud::Status::Ambiguous &&
+                  field_of(cg_res, "dm_shape_dispatch_rva").corroboration == ud::CorroborationStatus::Conflict &&
+                  !field_of(cg_res, "dm_shape_dispatch_rva").value.has_value() &&
+                  field_of(cg_res, "dm_world_raycast_rva").status == ud::Status::Ambiguous &&
+                  !field_of(cg_res, "dm_world_raycast_rva").value.has_value(),
+                  "domino_callgraph_conflict_cascades_to_dispatch_and_world");
         }
 
         // 6. Synthetic Layer 1 & Layer 2 checks
@@ -1220,7 +1353,47 @@ int wmain(int argc, wchar_t** argv) {
                 check(bundle_dir.parent_path().filename() == ud::wide(ud::local_date_ymd()) &&
                       ud::utf8(bundle_dir.filename().wstring()).starts_with("2.25.1.0.155284N"),
                       "save_bundle_uses_date_and_version_folder");
+                check(ud::fs::exists(bundle_dir / "cmf_override.json"), "save_bundle_emits_cmf_override_json");
             }
+        }
+
+        // 14. CMF/TRG Keytable extraction (3-region 155284) & AssetSync JSON/JSONL parsers
+        {
+            const std::string kExpectedPrefix = "1B3BBD21C44FDA8A26116E984060B92F";
+            check(cn_res.cmf.valid && cn_res.cmf.keytable_rva == 0x483B160 &&
+                  cn_res.cmf.keytable_hex.size() == 1024 && cn_res.cmf.keytable_hex.starts_with(kExpectedPrefix),
+                  "cmf_crypto_cn_155284_exact_keytable");
+            check(world_res.cmf.valid && world_res.cmf.keytable_rva == 0x3642F60 &&
+                  world_res.cmf.keytable_hex == cn_res.cmf.keytable_hex,
+                  "cmf_crypto_world_155284_exact_keytable");
+            check(nexon_res.cmf.valid && nexon_res.cmf.keytable_rva == 0x3B09280 &&
+                  nexon_res.cmf.keytable_hex == cn_res.cmf.keytable_hex,
+                  "cmf_crypto_nexon_155284_exact_keytable");
+            check(ud::parse_build_number("2.25.1.0.155284N") == 155284 &&
+                  ud::parse_build_number("prometheus-2_25_1_0-154905") == 154905 &&
+                  ud::parse_build_number("2.25.1.0.155284KB") == 155284,
+                  "parse_build_number_handles_all_formats");
+
+            const auto scan_rep = ud::parse_asset_scan_json(R"({
+                "ok": true, "ow_dir": "E:\\OW", "assets_dir": "D:\\assets",
+                "client_version": "prometheus-2_25_1_0-154905", "build_version": 154905,
+                "region": "DEV", "crypto_status": "override", "hero_total": 1, "hero_new_count": 1,
+                "map_total": 1, "map_new_count": 1,
+                "heroes": [{"hero_id_hex":"0x02E0000000000570","hero_low_hex":"0x570","name":"Doctrine","zh_name":"血律","slug":"doctrine","role":"Support","has_avatar":false,"has_overlay":false,"ability_total":9,"ability_missing":9,"is_new":true}],
+                "maps": [{"hex_id":"0688","map_index":1672,"name":"Practice Range","mode":"Practice Range","tri_filename":"0688_practice_range.tri","exists":false,"is_new":true}]
+            })");
+            check(scan_rep.ok && scan_rep.build_version == 154905 && scan_rep.crypto_status == "override" &&
+                  scan_rep.heroes.size() == 1 && scan_rep.heroes[0].slug == "doctrine" &&
+                  scan_rep.maps.size() == 1 && scan_rep.maps[0].hex_id == "0688",
+                  "asset_sync_parse_scan_json");
+
+            ud::AssetProgressEvent ev;
+            check(ud::parse_asset_progress_line(R"json({"event":"progress","done":2,"total":5,"stage":"hero","item":"Ana (ana)"})json", ev) &&
+                  ev.type == "progress" && ev.done == 2 && ev.total == 5 && ev.stage == "hero",
+                  "asset_sync_parse_progress_jsonl");
+            check(ud::parse_asset_progress_line(R"json({"event":"done","ok":true,"build_version":154905,"heroes_processed":2,"maps_processed":1,"maps_written":1,"scaffold_hpp":"D:\\a\\hero_scaffold.hpp"})json", ev) &&
+                  ev.type == "done" && ev.summary.ok && ev.summary.heroes_processed == 2 && ev.summary.maps_written == 1,
+                  "asset_sync_parse_done_jsonl");
         }
 
         std::cout << "PASS " << passed.size() << " checks\n";

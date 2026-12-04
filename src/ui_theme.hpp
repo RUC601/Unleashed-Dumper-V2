@@ -5,6 +5,12 @@
 
 namespace ud::theme {
 inline constexpr float header_height = 76.f, sidebar_width = 294.f;
+inline constexpr float header_switch_height = 32.f;
+inline constexpr float header_ws_offset = 22.f, header_ws_width = 196.f;
+inline constexpr float header_lang_offset = 230.f, header_lang_width = 140.f;
+inline constexpr float header_glass_offset = 382.f, header_glass_width = 152.f;
+inline constexpr float header_toolbar_left_offset = header_ws_offset - 2.f;
+inline constexpr float header_toolbar_right_offset = header_glass_offset + header_glass_width + 4.f;
 inline constexpr int min_width = 960, min_height = 640;
 
 // 4 selectable glass translucency presets (0 = Deep Smoke, 1 = Cool Clear [default], 2 = High Crystal, 3 = Ultra Clear)

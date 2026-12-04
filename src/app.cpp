@@ -1,17 +1,23 @@
 #include "app.hpp"
 #include "json.hpp"
 #include <windows.h>
+#include <rapidjson/prettywriter.h>
+#include <rapidjson/stringbuffer.h>
+#include <algorithm>
 #include <fstream>
 
 namespace ud {
 App::App(fs::path runtime) : runtime_(std::move(runtime)) {
     state_.output = runtime_ / "output";
-    const auto settings=runtime_/"settings.json";
-    if(fs::exists(settings)) {
+    state_.ow_client_dir = detect_default_ow_dir();
+    state_.un_assets_dir = detect_default_un_assets_dir(runtime_);
+
+    const auto settings = runtime_ / "settings.json";
+    if (fs::exists(settings)) {
         try {
             const auto doc = json::load(settings);
-            const auto parsed_lang = json::text(doc,"language")=="en"?Language::English:Language::Chinese;
-            const auto parsed_acrylic = json::flag(doc,"glass_acrylic",true);
+            const auto parsed_lang = json::text(doc, "language") == "en" ? Language::English : Language::Chinese;
+            const auto parsed_acrylic = json::flag(doc, "glass_acrylic", true);
             int parsed_preset = 1;
             if (doc.HasMember("glass_preset") && doc["glass_preset"].IsInt()) {
                 parsed_preset = std::clamp(doc["glass_preset"].GetInt(), 0, 3);
@@ -19,37 +25,65 @@ App::App(fs::path runtime) : runtime_(std::move(runtime)) {
             state_.language = parsed_lang;
             state_.glass_acrylic = parsed_acrylic;
             state_.glass_preset = parsed_preset;
+
+            const auto saved_ow = json::text(doc, "ow_client_dir");
+            if (!saved_ow.empty()) state_.ow_client_dir = wide(saved_ow);
+            const auto saved_assets = json::text(doc, "un_assets_dir");
+            if (!saved_assets.empty()) state_.un_assets_dir = wide(saved_assets);
+            const auto saved_cmf = json::text(doc, "cmf_override_path");
+            if (!saved_cmf.empty()) state_.cmf_override_path = wide(saved_cmf);
+            const auto saved_kr = json::text(doc, "extra_keyring_path");
+            if (!saved_kr.empty()) state_.extra_keyring_path = wide(saved_kr);
+        } catch (const std::exception&) {
+            state_.message = "Settings could not be read; using defaults";
         }
-        catch(const std::exception&) { state_.message="Settings could not be read; using defaults"; }
     }
 }
+
 void App::save_settings_locked() {
     const auto target = runtime_ / "settings.json";
     auto tmp = target;
     tmp += L".tmp." + std::to_wstring(GetCurrentProcessId());
+
+    rapidjson::StringBuffer buf;
+    rapidjson::PrettyWriter<rapidjson::StringBuffer> w(buf);
+    auto put_str = [&](const char* k, const std::string& v) {
+        w.Key(k);
+        w.String(v.data(), static_cast<rapidjson::SizeType>(v.size()));
+    };
+    w.StartObject();
+    put_str("language", state_.language == Language::English ? "en" : "zh");
+    w.Key("glass_acrylic"); w.Bool(state_.glass_acrylic);
+    w.Key("glass_preset"); w.Int(state_.glass_preset);
+    put_str("ow_client_dir", utf8(state_.ow_client_dir.wstring()));
+    put_str("un_assets_dir", utf8(state_.un_assets_dir.wstring()));
+    put_str("cmf_override_path", utf8(state_.cmf_override_path.wstring()));
+    put_str("extra_keyring_path", utf8(state_.extra_keyring_path.wstring()));
+    w.EndObject();
+
     {
         std::ofstream settings(tmp, std::ios::binary | std::ios::trunc);
-        settings << "{\"language\":\"" << (state_.language==Language::English?"en":"zh")
-                 << "\",\"glass_acrylic\":" << (state_.glass_acrylic?"true":"false")
-                 << ",\"glass_preset\":" << state_.glass_preset << "}\n";
+        settings.write(buf.GetString(), static_cast<std::streamsize>(buf.GetSize()));
+        settings.put('\n');
         if (!settings) {
             settings.close();
             std::error_code ignored; fs::remove(tmp, ignored);
-            state_.error=true; state_.message="Settings changed for this session; settings.json could not be saved";
+            state_.error = true; state_.message = "Settings changed for this session; settings.json could not be saved";
             return;
         }
     }
     if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::error_code ignored; fs::remove(tmp, ignored);
-        state_.error=true; state_.message="Settings changed for this session; settings.json could not be saved";
+        state_.error = true; state_.message = "Settings changed for this session; settings.json could not be saved";
     }
 }
+
 void App::set_language(Language language) {
-    std::scoped_lock lock(mutex_); state_.language=language;
+    std::scoped_lock lock(mutex_); state_.language = language;
     save_settings_locked();
 }
 void App::set_glass_acrylic(bool enabled) {
-    std::scoped_lock lock(mutex_); state_.glass_acrylic=enabled;
+    std::scoped_lock lock(mutex_); state_.glass_acrylic = enabled;
     save_settings_locked();
 }
 void App::set_glass_preset(int preset, bool persist) {
@@ -57,6 +91,39 @@ void App::set_glass_preset(int preset, bool persist) {
     state_.glass_preset = std::clamp(preset, 0, 3);
     if (persist) save_settings_locked();
 }
+void App::set_workspace(int workspace) {
+    std::scoped_lock lock(mutex_);
+    state_.active_workspace = std::clamp(workspace, 0, 1);
+}
+void App::set_ow_client_dir(const fs::path& dir) {
+    std::scoped_lock lock(mutex_);
+    if (!state_.busy) {
+        state_.ow_client_dir = dir;
+        save_settings_locked();
+    }
+}
+void App::set_un_assets_dir(const fs::path& dir) {
+    std::scoped_lock lock(mutex_);
+    if (!state_.busy) {
+        state_.un_assets_dir = dir;
+        save_settings_locked();
+    }
+}
+void App::set_cmf_override_path(const fs::path& file) {
+    std::scoped_lock lock(mutex_);
+    if (!state_.busy) {
+        state_.cmf_override_path = file;
+        save_settings_locked();
+    }
+}
+void App::set_extra_keyring_path(const fs::path& file) {
+    std::scoped_lock lock(mutex_);
+    if (!state_.busy) {
+        state_.extra_keyring_path = file;
+        save_settings_locked();
+    }
+}
+
 App::~App() {
     worker_.request_stop();
     if (worker_.joinable()) worker_.join();
@@ -102,6 +169,10 @@ void App::finish(Result result, const std::string& version, const fs::path& outp
     if (completed->cancelled) return;
     const auto saved = save_bundle(*completed, output, view().language);
     std::scoped_lock lock(mutex_); state_.saved = saved;
+    if (completed->cmf.valid && fs::exists(saved / "cmf_override.json")) {
+        state_.cmf_override_path = saved / "cmf_override.json";
+        save_settings_locked();
+    }
     state_.message = completed->profile == "not connected" ? "本线路提取方法待接入，输入信息已按版本保存" : completed->located_count() ? "分析完成，已按版本保存到本地" : "分析完成，未找到已支持的字段；结果已保存";
 }
 void App::task(const std::string& message, std::function<void(std::stop_token)> work) {
@@ -134,12 +205,14 @@ void App::open(const fs::path& file, bool scan_immediately) {
                     state_.versions.select(static_cast<int>(i)); state_.versions.entered[i] = result_version(*result); break;
                 }
                 state_.saved = file.parent_path();
+                if (fs::exists(state_.saved / "cmf_override.json")) {
+                    state_.cmf_override_path = state_.saved / "cmf_override.json";
+                    save_settings_locked();
+                }
                 state_.input_name = utf8(file.filename().wstring()); input_.clear(); device_selected_ = false;
             }
             return;
         }
-        // Selecting an offline source relinquishes the hardware session. Keeping
-        // it alive here would block a second tool while this app only reads files.
         {
             std::shared_ptr<DmaSession> old_dma;
             {
@@ -263,15 +336,24 @@ void App::dump_pe(const fs::path& parent) {
         const std::string folder_ver = archive_version_folder(region, raw_ver);
         const fs::path target_dir = allocate_pe_dump_dir(root_dir, region, folder_ver);
         const auto summary = save_pe_dump(image, target_dir, {}, region, folder_ver);
+        const auto cmf = extract_cmf_crypto(image, stop);
+        fs::path cmf_path;
+        if (cmf.valid) {
+            cmf_path = save_cmf_override(cmf, target_dir, parse_build_number(folder_ver));
+        }
         std::scoped_lock lock(mutex_);
         for (size_t i = 0; i < state_.versions.candidates.size(); ++i) {
             if (state_.versions.candidates[i].region == region && state_.versions.entered[i].empty())
                 state_.versions.entered[i] = folder_ver;
         }
+        if (!cmf_path.empty()) {
+            state_.cmf_override_path = cmf_path;
+            save_settings_locked();
+        }
         state_.saved = summary.pe_path.parent_path();
         state_.progress = 1.f;
         state_.message = "PE 镜像已导出：" + utf8(summary.pe_path.filename().wstring()) +
-            (summary.code_complete ? "（代码完整）" : "（含缺页，详见 coverage.json）");
+            (cmf.valid ? "（已自动提取 cmf_override.json）" : (summary.code_complete ? "（代码完整）" : "（含缺页，详见 coverage.json）"));
     });
 }
 void App::cancel() { worker_.request_stop(); progress(view().progress, "正在取消，保留已取得的部分结果"); }
@@ -282,6 +364,72 @@ void App::save(const fs::path& parent) {
         const auto directory = save_bundle(*result, parent, view().language);
         { std::scoped_lock lock(mutex_); state_.saved = directory; }
         progress(1.f, "已导出：" + utf8(directory.wstring()));
+    });
+}
+
+void App::scan_assets() {
+    const auto cur = view();
+    if (cur.busy) return;
+    task("扫描本地 Overwatch 客户端资产差异…", [this, ow = cur.ow_client_dir, assets = cur.un_assets_dir, cmf = cur.cmf_override_path, kr = cur.extra_keyring_path](std::stop_token stop) {
+        auto report = std::make_shared<AssetScanReport>(run_asset_scan(
+            runtime_, ow, assets, cmf, kr, stop, [this](float p, const std::string& t) { progress(p, t); }));
+        std::scoped_lock lock(mutex_);
+        state_.asset_report = report;
+        state_.error = !report->ok;
+        if (report->ok) {
+            state_.message = "扫描完成：英雄 " + std::to_string(report->hero_total) + "（新增/缺项 " + std::to_string(report->hero_new_count) +
+                "），地图 " + std::to_string(report->map_total) + "（新增/缺项 " + std::to_string(report->map_new_count) + "）";
+        } else {
+            state_.message = report->crypto_status == "unsupported-build"
+                ? "客户端版本 " + std::to_string(report->build_version) + " 暂未内置 CMF 密钥，请先在偏移分析页加载当日 PE 导出 cmf_override.json"
+                : (!report->error.empty() ? report->error : "资产扫描失败");
+        }
+    });
+}
+
+void App::sync_assets(AssetSyncRequest request) {
+    const auto cur = view();
+    if (cur.busy) return;
+    if (request.ow_dir.empty()) request.ow_dir = cur.ow_client_dir;
+    if (request.assets_dir.empty()) request.assets_dir = cur.un_assets_dir;
+    if (request.cmf_override_path.empty()) request.cmf_override_path = cur.cmf_override_path;
+    if (request.extra_keyring_path.empty()) request.extra_keyring_path = cur.extra_keyring_path;
+
+    task("正在提取静态资产…", [this, request = std::move(request)](std::stop_token stop) {
+        auto summary = std::make_shared<AssetSyncSummary>(run_asset_sync(
+            runtime_, request, stop, [this](float p, const std::string& t) { progress(p, t); }));
+        // Refresh diff report right after sync completes
+        std::shared_ptr<AssetScanReport> refreshed;
+        try {
+            refreshed = std::make_shared<AssetScanReport>(run_asset_scan(
+                runtime_, request.ow_dir, request.assets_dir, request.cmf_override_path, request.extra_keyring_path, stop));
+        } catch (...) {}
+
+        std::scoped_lock lock(mutex_);
+        state_.asset_summary = summary;
+        if (refreshed) state_.asset_report = refreshed;
+        if (!summary->scaffold_dir.empty()) state_.last_scaffold_dir = summary->scaffold_dir;
+        if (!summary->scaffold_hpp.empty()) state_.last_scaffold_hpp = summary->scaffold_hpp;
+        state_.saved = request.assets_dir;
+        state_.progress = 1.f;
+        state_.message = "提取完成：英雄 " + std::to_string(summary->heroes_processed) +
+            "，地图 " + std::to_string(summary->maps_written) + "/" + std::to_string(summary->maps_processed) +
+            (summary->warnings.empty() ? "" : ("（警告 " + std::to_string(summary->warnings.size()) + " 条）"));
+    });
+}
+
+void App::export_cmf_override_from_result() {
+    const auto cur = view();
+    if (cur.busy || !cur.result || !cur.result->cmf.valid) return;
+    task("从当前 PE 分析结果导出 cmf_override.json…", [this, res = cur.result, out_root = cur.output, build_hint = cur.asset_report ? cur.asset_report->build_version : 0u](std::stop_token) {
+        const uint32_t build = build_hint ? build_hint : parse_build_number(result_version(*res));
+        const fs::path target_dir = !view().saved.empty() ? view().saved : (out_root / wide(local_date_ymd()));
+        const fs::path file = save_cmf_override(res->cmf, target_dir, build);
+        std::scoped_lock lock(mutex_);
+        state_.cmf_override_path = file;
+        save_settings_locked();
+        state_.progress = 1.f;
+        state_.message = "已导出 CMF 密钥覆盖：" + utf8(file.wstring());
     });
 }
 

@@ -146,8 +146,9 @@ LRESULT WINAPI procedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam
             if (bottom && left) return HTBOTTOMLEFT; if (bottom && right) return HTBOTTOMRIGHT;
             if (left) return HTLEFT; if (right) return HTRIGHT; if (top) return HTTOP; if (bottom) return HTBOTTOM;
         }
-        const int toolbar_left = static_cast<int>((ud::theme::sidebar_width + 20) * scale);
-        if (point.y >= 16 * scale && point.y < 60 * scale && point.x >= toolbar_left && point.x < toolbar_left + 360 * scale) return HTCLIENT;
+        const int toolbar_left = static_cast<int>((ud::theme::sidebar_width + ud::theme::header_toolbar_left_offset) * scale);
+        const int toolbar_right = static_cast<int>((ud::theme::sidebar_width + ud::theme::header_toolbar_right_offset) * scale);
+        if (point.y >= 16 * scale && point.y < 60 * scale && point.x >= toolbar_left && point.x < toolbar_right) return HTCLIENT;
         if (point.y < ud::theme::header_height * scale && point.x < area.right - 138 * scale) return HTCAPTION;
         return HTCLIENT;
     }
