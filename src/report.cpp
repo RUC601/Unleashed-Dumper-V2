@@ -168,7 +168,9 @@ std::string engineering_text(const Result& r, Language language) {
     if(r.region=="CN") out << t("- CN 常量及解码：","- CN constants and decoding: ") << "`include/Game/Cn155284.hpp`.\n"
         << t("- Profile 字段：","- Profile fields: ") << "`include/Game/Offsets.hpp` / `kCnRuntimeProfile`.\n";
     else if(r.region=="WORLD") out << t("- World 解码：","- World decoding: ") << "`include/Game/RegionalLayout.hpp` / `World155284`.\n"
-        << t("- Profile 字段：","- Profile fields: ") << "`include/Game/Offsets.hpp` / `kWorld155284RuntimeProfile`.\n";
+        << t("- Profile 字段：","- Profile fields: ") << "`include/Game/Offsets.hpp` / `kWorld155284RuntimeProfile`.\n"
+        << t("- World Visibility 警告：World 大版本会轮换 Visibility 解密公式，必须通过 `VisibilityKeyRoot_RVA + VisibilityKey_Offset` 与 `VisibilityByteKey_RVA` 运行完整解密，严禁使用原始位掩码捷径（`visibilityClearMask`，会话密钥会在重启后随机翻转位极性）。\n",
+             "- World Visibility warning: major World builds rotate the Visibility decryptor; always run full decryption using `VisibilityKeyRoot_RVA + VisibilityKey_Offset` and `VisibilityByteKey_RVA`, and NEVER use raw bitmask shortcuts (`visibilityClearMask`), because the session key randomly flips raw bit polarity across restarts.\n");
     else if(r.region=="NEXON") out << t("- Nexon 解码按本地区指令核对；共享实现位置：","- Verify Nexon decoding against its own instructions; shared implementation: ") << "`include/Game/Cn155284.hpp`.\n"
         << t("- Profile 字段：","- Profile fields: ") << "`include/Game/Offsets.hpp` / `kNexon155284RuntimeProfile`.\n";
     out << t("- 三服的字段覆盖分别以本报告为准；同形公式不代表全套结构和 RVA 相同。\n","- This report defines coverage for the selected region; matching formulas do not imply identical layouts or RVAs.\n");

@@ -24,7 +24,7 @@ struct Pattern {
     std::vector<int> bytes;
     Bytes anchor;
     size_t anchor_offset{};
-    explicit Pattern(const std::string& text) {
+    explicit Pattern(const std::string& text, size_t min_fixed = 4) {
         std::istringstream in(text);
         std::string token;
         size_t start{};
@@ -43,7 +43,8 @@ struct Pattern {
             run.push_back(static_cast<uint8_t>(byte)); bytes.push_back(static_cast<int>(byte));
         }
         finish();
-        if (bytes.size() < 4 || bytes.size() > 16384 || anchor.size() < 2 || std::count_if(bytes.begin(), bytes.end(), [](int b) { return b >= 0; }) < 4)
+        if (bytes.size() < min_fixed || bytes.size() > 16384 || anchor.size() < 2 ||
+            static_cast<size_t>(std::count_if(bytes.begin(), bytes.end(), [](int b) { return b >= 0; })) < min_fixed)
             throw std::runtime_error("扫描规则缺少足够的固定字节");
     }
 };
@@ -206,6 +207,32 @@ Hits find(const Image& image, const Pattern& pattern, std::stop_token stop) {
                 if (!matches) continue;
                 if (hits.rvas.size() == 16) { hits.capped = true; return hits; }
                 hits.rvas.push_back(uint64_t(section.rva) + candidate);
+            }
+        }
+    }
+    return hits;
+}
+Hits find_in_window(const Image& image, const Pattern& pattern, uint64_t range_start, uint64_t range_end, std::stop_token stop) {
+    Hits hits;
+    hits.length = pattern.bytes.size();
+    if (range_start >= range_end || pattern.bytes.empty()) return hits;
+    for (const auto& section : image.sections) if (section.flags & IMAGE_SCN_MEM_EXECUTE) {
+        const uint64_t sec_start = section.rva;
+        for (const auto span : section.valid) {
+            const uint64_t span_start = sec_start + span.offset;
+            const uint64_t span_end = span_start + span.size;
+            const uint64_t lo = std::max(span_start, range_start);
+            const uint64_t hi = std::min(span_end, range_end);
+            if (lo >= hi || hi - lo < pattern.bytes.size()) continue;
+            const size_t off_lo = static_cast<size_t>(lo - sec_start);
+            const size_t off_hi = static_cast<size_t>(hi - sec_start);
+            for (size_t pos = off_lo; pos + pattern.bytes.size() <= off_hi && !stop.stop_requested(); ++pos) {
+                bool matches = true;
+                for (size_t i = 0; i < pattern.bytes.size(); ++i)
+                    if (pattern.bytes[i] >= 0 && section.bytes[pos + i] != pattern.bytes[i]) { matches = false; break; }
+                if (!matches) continue;
+                if (hits.rvas.size() == 64) { hits.capped = true; return hits; }
+                hits.rvas.push_back(sec_start + pos);
             }
         }
     }
@@ -1012,7 +1039,17 @@ Result scan(const Image& image, const fs::path& rules, const fs::path& runtime, 
                         throw std::runtime_error("Reference anchor was not uniquely recovered");
                     }
                     roots.push_back(*reference->value);
-                    if (mode == "semantic_skeleton" && spec.HasMember("rule")) {
+                    if (mode == "semantic_skeleton" && spec.HasMember("pattern")) {
+                        roots.clear();
+                        const auto before = bounded(spec, "window_before", 0, 4096);
+                        const auto after = bounded(spec, "window_size", 0x200, 4096);
+                        const uint64_t start = *reference->value >= before ? *reference->value - before : 0;
+                        const uint64_t end = std::min<uint64_t>(image.image_size, *reference->value + after);
+                        const auto local = find_in_window(image, Pattern(json::text(spec, "pattern"), 2), start, end, stop);
+                        if (local.capped) { field.status = Status::Ambiguous; throw std::runtime_error("Scoped local byte anchor search was capped"); }
+                        roots = local.rvas;
+                        if (roots.empty()) throw std::runtime_error("Local byte anchor was not found inside the referenced window");
+                    } else if (mode == "semantic_skeleton" && spec.HasMember("rule")) {
                         roots.clear();
                         const auto found = matches.find(json::text(spec, "rule"));
                         const auto scope = bounded(spec, "window_size", 0x200);

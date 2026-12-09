@@ -10889,6 +10889,12 @@
           "id": "world_native_outline_owner",
           "label": "native outline getter structural owner",
           "pattern": "40 53 48 83 EC 20 49 8B D8 4D 85 C0 74 22 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 74 11 41 B8 1A 00 00 00 48 8B D3 48 8B C8 E8 ?? ?? ?? ?? 48 8B 1D ?? ?? ?? ?? 48 8D 4C 24 40 E8 ?? ?? ?? ?? 48 8B 8B ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? B9 ?? ?? ?? ?? 48 8B 14 D0 48 81 C2 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 4C 24 50 66 0F 6E C8 E8 ?? ?? ?? ?? B0 01 48 83 C4 20 5B C3"
+        },
+        {
+          "id": "world_visibility_epilogue",
+          "label": "world_visibility_epilogue",
+          "baseline_rva": "0x6d2d82",
+          "pattern": "75 0D F3 0F 10 05 ?? ?? ?? ?? 48 83 C4 28 C3 0F 57 C0 48 83 C4 28 C3"
         }
       ],
       "fields": [
@@ -15323,6 +15329,689 @@
             }
           ],
           "semantic_note": "dmTriMesh::vertices pointer offset (16-byte unquantized float4 vertices; vertexCount +0x3C, triangleCount +0x40)."
+        },
+        {
+          "id": "visibility_epilogue_rva",
+          "name": "VisibilityEpilogue_RVA",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "rva",
+          "rule": "world_visibility_epilogue",
+          "extract": "match",
+          "hidden": true,
+          "consumer": ""
+        },
+        {
+          "id": "visibility_decrypt_site",
+          "name": "VisibilityDecryptSite_RVA",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "rva",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_epilogue_rva",
+          "window_before": "0x180",
+          "window_size": "0x0",
+          "pattern": "48 83 EC 28 48 8B ?? 40",
+          "decode_size": "0x10",
+          "steps": [
+            {
+              "mnemonic": "sub",
+              "register": "rsp",
+              "imm_value": "0x28",
+              "capture": "rva"
+            },
+            {
+              "mnemonic": "mov",
+              "mem_disp": "0x40",
+              "non_stack_mem": true,
+              "max_gap": 0
+            }
+          ],
+          "capture_step": 0,
+          "capture": "rva",
+          "hidden": false,
+          "consumer": "RegionalLayout::World155284::DecodeVisibility (site anchor)",
+          "semantic_note": "World Visibility rotates across major builds; never use raw bitmask shortcuts (session key flips raw bit polarity across restarts)."
+        },
+        {
+          "id": "visibility_offset",
+          "name": "VisibilityValueOffset",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "member",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_decrypt_site",
+          "window_size": "0x30",
+          "steps": [
+            {
+              "mnemonic": "mov",
+              "mem_disp": "0x40",
+              "non_stack_mem": true
+            },
+            {
+              "mnemonic": "mov",
+              "non_stack_mem": true,
+              "max_gap": 2,
+              "capture": "mem"
+            }
+          ],
+          "capture_step": 1,
+          "capture": "mem",
+          "baseline": "0x98",
+          "hidden": false,
+          "consumer": "RuntimeOffsetProfile::VisibilityValueOffset",
+          "semantic_note": "World Visibility rotates across major builds; never use raw bitmask shortcuts (session key flips raw bit polarity across restarts)."
+        },
+        {
+          "id": "visibility_key_root_rva",
+          "name": "VisibilityKeyRoot_RVA",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "rva",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_decrypt_site",
+          "window_size": "0x160",
+          "pattern": "48 8B",
+          "decode_size": "0x20",
+          "steps": [
+            {
+              "mnemonic": "mov",
+              "rip_mem": true,
+              "rip_target_in_section": ".data",
+              "capture": "rip"
+            },
+            {
+              "mnemonic": "xor",
+              "non_stack_mem": true,
+              "max_gap": 2
+            }
+          ],
+          "capture_step": 0,
+          "capture": "rip",
+          "hidden": false,
+          "consumer": "RuntimeOffsetProfile::componentKeyRootRva (GKEY_PTR)",
+          "semantic_note": "World Visibility rotates across major builds; never use raw bitmask shortcuts (session key flips raw bit polarity across restarts)."
+        },
+        {
+          "id": "visibility_key_offset",
+          "name": "VisibilityKey_Offset",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "member",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_decrypt_site",
+          "window_size": "0x160",
+          "pattern": "48 8B",
+          "decode_size": "0x20",
+          "steps": [
+            {
+              "mnemonic": "mov",
+              "rip_mem": true,
+              "rip_target_in_section": ".data"
+            },
+            {
+              "mnemonic": "xor",
+              "non_stack_mem": true,
+              "max_gap": 2,
+              "capture": "mem"
+            }
+          ],
+          "capture_step": 1,
+          "capture": "mem",
+          "hidden": false,
+          "consumer": "RuntimeOffsetProfile::visibilityKeyOffset",
+          "semantic_note": "World Visibility rotates across major builds; never use raw bitmask shortcuts (session key flips raw bit polarity across restarts)."
+        },
+        {
+          "id": "visibility_byte_key_rva",
+          "name": "VisibilityByteKey_RVA",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "rva",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_decrypt_site",
+          "window_size": "0x160",
+          "pattern": "0F B6",
+          "decode_size": "0x20",
+          "steps": [
+            {
+              "mnemonic": "movzx",
+              "rip_mem": true,
+              "rip_target_in_section": ".data",
+              "capture": "rip"
+            },
+            {
+              "mnemonic": "xor",
+              "max_gap": 1
+            }
+          ],
+          "capture_step": 0,
+          "capture": "rip",
+          "hidden": false,
+          "consumer": "RuntimeOffsetProfile::visibilityKeyByteRva",
+          "semantic_note": "World Visibility rotates across major builds; never use raw bitmask shortcuts (session key flips raw bit polarity across restarts)."
+        },
+        {
+          "id": "vis_add1",
+          "name": "VIS_ADD1",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "constant",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_decrypt_site",
+          "window_size": "0x38",
+          "steps": [
+            {
+              "mnemonic": "mov",
+              "mem_disp": "0x40",
+              "non_stack_mem": true
+            },
+            {
+              "mnemonic": "mov",
+              "rip_mem": true,
+              "rip_target_in_section": ".data",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "non_stack_mem": true,
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "xor",
+              "non_stack_mem": true,
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movabs",
+              "imm_size": 8,
+              "max_gap": 0,
+              "capture": "imm"
+            },
+            {
+              "mnemonic": "add",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "mem_disp": "0x38",
+              "max_gap": 0
+            }
+          ],
+          "capture_step": 4,
+          "capture": "imm",
+          "hidden": true,
+          "consumer": ""
+        },
+        {
+          "id": "vis_helper_rva",
+          "name": "VisibilityHelper_RVA",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "rva",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_decrypt_site",
+          "window_size": "0x140",
+          "pattern": "48 8D 4C 24 38 E8",
+          "decode_size": "0x40",
+          "steps": [
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x38"
+            },
+            {
+              "mnemonic": "call",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "mem_disp": "0x38",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "shl",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "shr",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "or",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movzx",
+              "rip_mem": true,
+              "rip_target_in_section": ".data",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "xor",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movabs",
+              "imm_size": 8,
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "ror",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "add",
+              "max_gap": 0
+            }
+          ],
+          "capture_step": 1,
+          "capture": "call_target",
+          "hidden": false,
+          "consumer": "RegionalLayout::World155284::DecodeVisibility (helper)",
+          "semantic_note": "Honest fail-closed if World Visibility formula rotates; re-disassemble VisibilityDecryptSite_RVA on mismatch."
+        },
+        {
+          "id": "vis_helper_sub",
+          "name": "VIS_HELPER_SUB",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "constant",
+          "extract": "referenced",
+          "reference": "vis_helper_rva",
+          "pattern": "48 8B 01 48 BA ?? ?? ?? ?? ?? ?? ?? ?? 48 2B C2 48 BA ?? ?? ?? ?? ?? ?? ?? ?? 48 33 C2 48 C1 C8 ?? 48 89 01 C3",
+          "offset": 3,
+          "operand": "imm",
+          "mnemonic": "movabs",
+          "hidden": true,
+          "consumer": ""
+        },
+        {
+          "id": "vis_helper_xor",
+          "name": "VIS_HELPER_XOR",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "constant",
+          "extract": "referenced",
+          "reference": "vis_helper_rva",
+          "pattern": "48 8B 01 48 BA ?? ?? ?? ?? ?? ?? ?? ?? 48 2B C2 48 BA ?? ?? ?? ?? ?? ?? ?? ?? 48 33 C2 48 C1 C8 ?? 48 89 01 C3",
+          "offset": 16,
+          "operand": "imm",
+          "mnemonic": "movabs",
+          "hidden": true,
+          "consumer": ""
+        },
+        {
+          "id": "vis_helper_ror",
+          "name": "VIS_HELPER_ROR",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "constant",
+          "extract": "referenced",
+          "reference": "vis_helper_rva",
+          "pattern": "48 8B 01 48 BA ?? ?? ?? ?? ?? ?? ?? ?? 48 2B C2 48 BA ?? ?? ?? ?? ?? ?? ?? ?? 48 33 C2 48 C1 C8 ?? 48 89 01 C3",
+          "offset": 29,
+          "operand": "imm",
+          "mnemonic": "ror",
+          "hidden": true,
+          "consumer": ""
+        },
+        {
+          "id": "vis_rol_shl",
+          "name": "VIS_ROL_SHL",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "constant",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_decrypt_site",
+          "window_size": "0x140",
+          "pattern": "48 8D 4C 24 38 E8",
+          "decode_size": "0x40",
+          "steps": [
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x38"
+            },
+            {
+              "mnemonic": "call",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "mem_disp": "0x38",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "shl",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "shr",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "or",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movzx",
+              "rip_mem": true,
+              "rip_target_in_section": ".data",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "xor",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movabs",
+              "imm_size": 8,
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "ror",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "add",
+              "max_gap": 0
+            }
+          ],
+          "capture_step": 4,
+          "capture": "imm",
+          "hidden": true,
+          "consumer": ""
+        },
+        {
+          "id": "vis_rol_shr",
+          "name": "VIS_ROL_SHR",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "constant",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_decrypt_site",
+          "window_size": "0x140",
+          "pattern": "48 8D 4C 24 38 E8",
+          "decode_size": "0x40",
+          "steps": [
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x38"
+            },
+            {
+              "mnemonic": "call",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "mem_disp": "0x38",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "shl",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "shr",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "or",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movzx",
+              "rip_mem": true,
+              "rip_target_in_section": ".data",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "xor",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movabs",
+              "imm_size": 8,
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "ror",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "add",
+              "max_gap": 0
+            }
+          ],
+          "capture_step": 5,
+          "capture": "imm",
+          "hidden": true,
+          "consumer": ""
+        },
+        {
+          "id": "vis_add2",
+          "name": "VIS_ADD2",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "constant",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_decrypt_site",
+          "window_size": "0x140",
+          "pattern": "48 8D 4C 24 38 E8",
+          "decode_size": "0x40",
+          "steps": [
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x38"
+            },
+            {
+              "mnemonic": "call",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "mem_disp": "0x38",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "shl",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "shr",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "or",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movzx",
+              "rip_mem": true,
+              "rip_target_in_section": ".data",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "xor",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movabs",
+              "imm_size": 8,
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "ror",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "add",
+              "max_gap": 0
+            }
+          ],
+          "capture_step": 9,
+          "capture": "imm",
+          "hidden": true,
+          "consumer": ""
+        },
+        {
+          "id": "vis_ror3",
+          "name": "VIS_ROR3",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "constant",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_decrypt_site",
+          "window_size": "0x140",
+          "pattern": "48 8D 4C 24 38 E8",
+          "decode_size": "0x40",
+          "steps": [
+            {
+              "mnemonic": "lea",
+              "mem_disp": "0x38"
+            },
+            {
+              "mnemonic": "call",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "mem_disp": "0x38",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "mov",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "shl",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "shr",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "or",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movzx",
+              "rip_mem": true,
+              "rip_target_in_section": ".data",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "xor",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "movabs",
+              "imm_size": 8,
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "ror",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "add",
+              "max_gap": 0
+            }
+          ],
+          "capture_step": 10,
+          "capture": "imm",
+          "hidden": true,
+          "consumer": ""
+        },
+        {
+          "id": "vis_final_xor",
+          "name": "VIS_FINAL_XOR",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "constant",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_epilogue_rva",
+          "window_before": "0x20",
+          "window_size": "0x4",
+          "pattern": "48 B8",
+          "decode_size": "0x18",
+          "steps": [
+            {
+              "mnemonic": "movabs",
+              "imm_size": 8,
+              "capture": "imm"
+            },
+            {
+              "mnemonic": "xor",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "cmp",
+              "imm_size": 1,
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "jne",
+              "max_gap": 0
+            }
+          ],
+          "capture_step": 0,
+          "capture": "imm",
+          "hidden": true,
+          "consumer": ""
+        },
+        {
+          "id": "vis_true",
+          "name": "VIS_TRUE",
+          "group": "component layout",
+          "checklist_group": "7. Crypto & Context",
+          "kind": "constant",
+          "extract": "semantic_skeleton",
+          "reference": "visibility_epilogue_rva",
+          "window_before": "0x20",
+          "window_size": "0x4",
+          "pattern": "48 B8",
+          "decode_size": "0x18",
+          "steps": [
+            {
+              "mnemonic": "movabs",
+              "imm_size": 8
+            },
+            {
+              "mnemonic": "xor",
+              "max_gap": 0
+            },
+            {
+              "mnemonic": "cmp",
+              "imm_size": 1,
+              "max_gap": 0,
+              "capture": "imm"
+            },
+            {
+              "mnemonic": "jne",
+              "max_gap": 0
+            }
+          ],
+          "capture_step": 2,
+          "capture": "imm",
+          "hidden": true,
+          "consumer": ""
         }
       ],
       "constraints": [],
@@ -15636,6 +16325,24 @@
             "dm_trimesh_bvh_mask_offset",
             "dm_trimesh_tri_mask_offset"
           ]
+        },
+        {
+          "id": "decrypt_visibility",
+          "name": "World::Visibility (full decrypt; never use raw bitmask shortcuts)",
+          "body": "// World visibility rotates across major builds; NEVER use raw bitmask shortcuts (session key flips polarity across restarts).\ngkey_ptr = read64(base + ${visibility_key_root_rva})\nkey = read64(gkey_ptr + ${visibility_key_offset})\nbyte_key = read_u8(base + ${visibility_byte_key_rva})\nv = read64(visibility_component + ${visibility_offset})\nv ^= key\nv += ${vis_add1}\nv -= ${vis_helper_sub}\nv ^= ${vis_helper_xor}\nv = ror64(v, ${vis_helper_ror})\nv = ror64(v, ${vis_rol_shr}) // (v << ${vis_rol_shl}) | (v >> ${vis_rol_shr})\nv ^= byte_key\nv = ror64(v, ${vis_ror3})\nv += ${vis_add2}\nv ^= ${vis_final_xor}\nvisible = (v != 0) // standalone weight getter compares v == ${vis_true}",
+          "requires": [
+            "visibility_decrypt_site",
+            "vis_helper_rva"
+          ],
+          "checks": [
+            {
+              "sum": [
+                "vis_rol_shl",
+                "vis_rol_shr"
+              ],
+              "equals": 64
+            }
+          ]
         }
       ],
       "unresolved": [
@@ -15643,7 +16350,8 @@
         "Only independently matched method windows are connected for this region; unavailable CN methods were not substituted.",
         "Skeleton count: no independent count getter extraction is connected. Consult the current UN SkeletonRead.hpp separately; runtime consumer values are not scan findings.",
         "Context-map output proves static method parameters only; DMA synchronization, body lifecycle and health transitions are not validated by this scan.",
-        "UID D0/D4/D8 are structural signature discriminators. A changed UID layout is unsupported rather than guessed."
+        "UID D0/D4/D8 are structural signature discriminators. A changed UID layout is unsupported rather than guessed.",
+        "World Visibility rotates across major builds; extract VisibilityKeyRoot_RVA, VisibilityKey_Offset, and VisibilityByteKey_RVA and re-verify full decryption rather than using raw bitmask shortcuts (session key flips raw bit polarity across restarts)."
       ],
       "corroborations": [
         {
