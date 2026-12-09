@@ -1,7 +1,6 @@
 #include "app.hpp"
 #include "ui_theme.hpp"
 #include <windows.h>
-#include <commdlg.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <d3d11.h>
@@ -344,41 +343,123 @@ bool segmented_two(const char* id, const char* left_label, const char* right_lab
     return toggled;
 }
 
-fs::path choose_filtered_file(HWND window, const wchar_t* filter, const std::string& title_utf8, const fs::path& initial_dir = {}) {
-    wchar_t filename[32768]{};
-    OPENFILENAMEW dialog{};
-    dialog.lStructSize = sizeof(dialog); dialog.hwndOwner = window; dialog.lpstrFile = filename; dialog.nMaxFile = static_cast<DWORD>(std::size(filename));
-    dialog.lpstrFilter = filter;
-    std::wstring init_dir_w;
-    std::error_code dir_ec;
-    if (!initial_dir.empty() && fs::exists(initial_dir, dir_ec)) {
-        init_dir_w = initial_dir.wstring();
-        dialog.lpstrInitialDir = init_dir_w.c_str();
+struct CachedPathStat {
+    double timestamp{};
+    bool exists{};
+    bool is_dir{};
+};
+
+CachedPathStat cached_path_stat(const fs::path& p) {
+    if (p.empty()) return {};
+    static std::unordered_map<std::wstring, CachedPathStat> cache;
+    const double now = ImGui::GetTime();
+    const std::wstring key = p.wstring();
+    if (auto it = cache.find(key); it != cache.end() && (now - it->second.timestamp) < 0.5) {
+        return it->second;
     }
-    const auto title = wide(title_utf8); dialog.lpstrTitle = title.c_str();
-    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    return GetOpenFileNameW(&dialog) ? fs::path(filename) : fs::path{};
+    if (cache.size() >= 32) cache.clear();
+    std::error_code ec;
+    const bool exists = fs::exists(p, ec) && !ec;
+    ec.clear();
+    const bool is_dir = exists && fs::is_directory(p, ec) && !ec;
+    const CachedPathStat st{now, exists, is_dir};
+    cache[key] = st;
+    return st;
 }
-fs::path choose_file(HWND window, const fs::path& initial_dir = {}) {
-    return choose_filtered_file(window, L"Dump / Capture / Result\0*.exe;*.dll;*.bin;*.json\0All files\0*.*\0",
-                                tr("打开 PE Dump 或保存结果", "Open PE Dump or saved result"), initial_dir);
+
+bool cached_file_exists(const fs::path& p) {
+    const auto st = cached_path_stat(p);
+    return st.exists && !st.is_dir;
 }
-fs::path choose_folder(HWND window, const char* title_override = nullptr) {
-    IFileOpenDialog* dialog{};
+
+bool cached_dir_exists(const fs::path& p) {
+    const auto st = cached_path_stat(p);
+    return st.exists && st.is_dir;
+}
+
+fs::path preferred_output_dir(const ViewState& state, bool ensure_default_exists = false) {
+    if (!state.saved.empty() && cached_dir_exists(state.saved)) return state.saved;
+    if (ensure_default_exists && !state.output.empty()) {
+        std::error_code ec;
+        fs::create_directories(state.output, ec);
+    }
+    return state.output;
+}
+
+void open_in_explorer(HWND window, const fs::path& dir, bool ensure_exists = false) {
+    if (dir.empty()) return;
+    std::error_code ec;
+    if (ensure_exists) fs::create_directories(dir, ec);
+    if (!fs::exists(dir, ec)) return;
+    ShellExecuteW(window, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void set_dialog_folder(IFileOpenDialog* dialog, const fs::path& dir) {
+    if (!dialog || dir.empty()) return;
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
+    Microsoft::WRL::ComPtr<IShellItem> folder;
+    if (SUCCEEDED(SHCreateItemFromParsingName(dir.c_str(), nullptr, IID_PPV_ARGS(&folder)))) {
+        dialog->SetFolder(folder.Get());
+    }
+}
+
+fs::path choose_filtered_file(HWND window, std::span<const COMDLG_FILTERSPEC> filters,
+                              const std::string& title_utf8, const fs::path& initial_dir = {}) {
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return {};
     DWORD options{};
-    dialog->GetOptions(&options); dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    dialog->SetTitle(wide(title_override ? title_override : tr("选择保存位置", "Choose output folder")).c_str());
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+    if (!filters.empty()) {
+        dialog->SetFileTypes(static_cast<UINT>(filters.size()), filters.data());
+        dialog->SetFileTypeIndex(1);
+    }
+    dialog->SetTitle(wide(title_utf8).c_str());
+    set_dialog_folder(dialog.Get(), initial_dir);
     fs::path path;
     if (SUCCEEDED(dialog->Show(window))) {
-        IShellItem* item{};
+        Microsoft::WRL::ComPtr<IShellItem> item;
         if (SUCCEEDED(dialog->GetResult(&item))) {
             PWSTR value{};
-            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &value))) { path = value; CoTaskMemFree(value); }
-            item->Release();
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &value))) {
+                path = value;
+                CoTaskMemFree(value);
+            }
         }
     }
-    dialog->Release(); return path;
+    return path;
+}
+
+fs::path choose_file(HWND window, const fs::path& initial_dir = {}) {
+    static constexpr COMDLG_FILTERSPEC kFilters[]{
+        {L"Dump / Capture / Result (*.exe;*.dll;*.bin;*.json)", L"*.exe;*.dll;*.bin;*.json"},
+        {L"All files (*.*)", L"*.*"},
+    };
+    return choose_filtered_file(window, kFilters,
+                                tr("载入 PE 镜像或保存结果", "Load PE Dump or saved result"), initial_dir);
+}
+
+fs::path choose_folder(HWND window, const char* title_override = nullptr, const fs::path& initial_dir = {}) {
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return {};
+    DWORD options{};
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+    dialog->SetTitle(wide(title_override ? title_override : tr("选择保存位置", "Choose output folder")).c_str());
+    set_dialog_folder(dialog.Get(), initial_dir);
+    fs::path path;
+    if (SUCCEEDED(dialog->Show(window))) {
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        if (SUCCEEDED(dialog->GetResult(&item))) {
+            PWSTR value{};
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &value))) {
+                path = value;
+                CoTaskMemFree(value);
+            }
+        }
+    }
+    return path;
 }
 
 std::string to_lower_ascii(std::string s) {
@@ -605,9 +686,11 @@ void sidebar_view(App& app, const ViewState& state, const ActivePalette& pal, HW
     heading(tr("样本与 DMA", "Source & DMA"), 14.5f, text);
     ImGui::Dummy(ImVec2(0, 2.f * s));
     const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-    if (glass_button(tr("打开文件##open", "Open file##open"), ImVec2(half, 34.f * s), pal, ButtonStyle::Neutral)) {
-        if (auto path = choose_file(window, state.output); !path.empty()) app.open(path);
+    if (glass_button(tr("载入 PE##open", "Load PE##open"), ImVec2(half, 34.f * s), pal, ButtonStyle::Neutral)) {
+        if (auto path = choose_file(window, preferred_output_dir(state, true)); !path.empty()) app.open(path);
     }
+    hint(tr("载入本地 PE 镜像或历史 result.json 进行离线分析（默认打开程序旁 output）",
+            "Load a local PE dump or saved result.json for offline analysis (starts in local output)"));
     ImGui::SameLine();
     if (glass_button(state.connected ? tr("已连接 DMA##dma", "DMA Connected##dma") : tr("连接 DMA##dma", "Connect DMA##dma"),
                      ImVec2(half, 34.f * s), pal, state.connected ? ButtonStyle::OutlineGreen : ButtonStyle::OutlineAccent)) {
@@ -645,22 +728,25 @@ void sidebar_view(App& app, const ViewState& state, const ActivePalette& pal, HW
         hint(src_text);
     }
 
-    // Section 4: Local Archive Root
+    // Section 4: Local Export Directory (always under <exe>/output/<YYYYMMDD>/<version>/)
     ImGui::Dummy(ImVec2(0, (compact ? 6.f : 10.f) * s));
-    heading(tr("归档位置", "Output Folder"), 14.5f, text);
+    heading(tr("导出目录", "Export Folder"), 14.5f, text);
     ImGui::Dummy(ImVec2(0, 2.f * s));
-    auto folder = utf8(state.output.filename().wstring());
-    if (folder.empty()) folder = utf8(state.output.wstring());
-    if (glass_button((tr("目录  ·  ", "Folder  ·  ") + folder + "###out_dir").c_str(), ImVec2(-FLT_MIN, 34.f * s), pal, ButtonStyle::Neutral)) {
-        if (auto path = choose_folder(window); !path.empty()) app.set_output(path);
+    const bool has_saved = !state.saved.empty() && cached_dir_exists(state.saved);
+    const fs::path export_dir = has_saved ? state.saved : state.output;
+    auto folder = utf8(export_dir.filename().wstring());
+    if (folder.empty()) folder = utf8(export_dir.wstring());
+    const std::string export_btn = std::string(tr("打开  ·  ", "Open  ·  ")) + folder + "###open_out_dir";
+    if (glass_button(export_btn.c_str(), ImVec2(-FLT_MIN, 34.f * s), pal, has_saved ? ButtonStyle::OutlineGreen : ButtonStyle::Neutral)) {
+        open_in_explorer(window, export_dir, !has_saved);
     }
-    hint(utf8(state.output.wstring()));
+    hint(utf8(export_dir.wstring()));
 
     ImGui::EndDisabled();
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
-    // Persistent Status Line + Open Folder / Details
+    // Persistent Status Line + Details
     ImGui::SetCursorPos(ImVec2(16.f * s, size.y - 102.f * s));
     const ImVec4 dot_col = state.error ? accent : state.busy ? text : state.saved.empty() ? muted : emerald;
     const auto status = state.error ? tr("出错 · 查看详情", "Error · details")
@@ -672,12 +758,6 @@ void sidebar_view(App& app, const ViewState& state, const ActivePalette& pal, HW
     ImGui::SetCursorPosX(30.f * s);
     ImGui::TextColored(state.error ? accent : text_soft, "%s", status);
     hint(diagnostic(state.message));
-    if (!state.saved.empty() && !state.busy) {
-        ImGui::SameLine();
-        if (ImGui::SmallButton(tr("打开目录", "Open")))
-            ShellExecuteW(window, L"open", state.saved.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        hint(utf8(state.saved.wstring()));
-    }
     if (state.error || state.busy || !state.message.empty()) {
         ImGui::SameLine();
         if (ImGui::SmallButton(tr("详情", "Details"))) ImGui::OpenPopup("##task_details_popup");
@@ -904,40 +984,6 @@ bool view_tab(const char* label, bool selected) {
     return clicked;
 }
 
-struct CachedPathStat {
-    double timestamp{};
-    bool exists{};
-    bool is_dir{};
-};
-
-CachedPathStat cached_path_stat(const fs::path& p) {
-    if (p.empty()) return {};
-    static std::unordered_map<std::wstring, CachedPathStat> cache;
-    const double now = ImGui::GetTime();
-    const std::wstring key = p.wstring();
-    if (auto it = cache.find(key); it != cache.end() && (now - it->second.timestamp) < 0.5) {
-        return it->second;
-    }
-    if (cache.size() >= 32) cache.clear();
-    std::error_code ec;
-    const bool exists = fs::exists(p, ec) && !ec;
-    ec.clear();
-    const bool is_dir = exists && fs::is_directory(p, ec) && !ec;
-    const CachedPathStat st{now, exists, is_dir};
-    cache[key] = st;
-    return st;
-}
-
-bool cached_file_exists(const fs::path& p) {
-    const auto st = cached_path_stat(p);
-    return st.exists && !st.is_dir;
-}
-
-bool cached_dir_exists(const fs::path& p) {
-    const auto st = cached_path_stat(p);
-    return st.exists && st.is_dir;
-}
-
 std::string short_path_label(const fs::path& p, const char* empty_fallback) {
     if (p.empty()) return empty_fallback;
     const auto full = utf8(p.wstring());
@@ -1044,14 +1090,14 @@ void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette
 
     if (glass_button((std::string(tr("OW 客户端: ", "OW Client: ")) + short_path_label(state.ow_client_dir, tr("未选择", "Select…")) + "###ow_dir").c_str(),
                      ImVec2(path_w, 30.f * s), pal, ButtonStyle::Neutral, true)) {
-        if (auto p = choose_folder(window, tr("选择本地 Overwatch 安装目录", "Choose local Overwatch installation folder")); !p.empty())
+        if (auto p = choose_folder(window, tr("选择本地 Overwatch 安装目录", "Choose local Overwatch installation folder"), state.ow_client_dir); !p.empty())
             app.set_ow_client_dir(p);
     }
     hint(utf8(state.ow_client_dir.wstring()));
     ImGui::SameLine();
     if (glass_button((std::string(tr("UN 资产目录: ", "UN Assets: ")) + short_path_label(state.un_assets_dir, tr("未选择", "Select…")) + "###assets_dir").c_str(),
                      ImVec2(path_w, 30.f * s), pal, ButtonStyle::Neutral, true)) {
-        if (auto p = choose_folder(window, tr("选择 UN assets 目录", "Choose UN assets directory")); !p.empty())
+        if (auto p = choose_folder(window, tr("选择 UN assets 目录", "Choose UN assets directory"), state.un_assets_dir); !p.empty())
             app.set_un_assets_dir(p);
     }
     hint(utf8(state.un_assets_dir.wstring()));
@@ -1082,7 +1128,11 @@ void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette
         (cmf_missing ? tr("(文件缺失) ", "(missing) ") : "") +
         short_path_label(state.cmf_override_path, tr("自动/内置", "Built-in")) + "###cmf_file";
     if (glass_button(cmf_lbl.c_str(), ImVec2(cmf_btn_w, 28.f * s), pal, cmf_missing ? ButtonStyle::OutlineAccent : ButtonStyle::Neutral, true)) {
-        if (auto p = choose_filtered_file(window, L"CMF Override JSON\0*.json\0All files\0*.*\0", tr("选择 cmf_override.json", "Select cmf_override.json"), state.output); !p.empty())
+        static constexpr COMDLG_FILTERSPEC kCmfFilters[]{
+            {L"CMF Override JSON (*.json)", L"*.json"},
+            {L"All files (*.*)", L"*.*"},
+        };
+        if (auto p = choose_filtered_file(window, kCmfFilters, tr("选择 cmf_override.json", "Select cmf_override.json"), preferred_output_dir(state, true)); !p.empty())
             app.set_cmf_override_path(p);
     }
     hint(cmf_missing ? (std::string(tr("文件不存在：", "File not found: ")) + utf8(state.cmf_override_path.wstring()))
@@ -1100,7 +1150,11 @@ void draw_assets_workspace(App& app, const ViewState& state, const ActivePalette
         (kr_missing ? tr("(文件缺失) ", "(missing) ") : "") +
         short_path_label(state.extra_keyring_path, tr("无额外密钥", "None")) + "###kr_file";
     if (glass_button(kr_lbl.c_str(), ImVec2(kr_btn_w, 28.f * s), pal, kr_missing ? ButtonStyle::OutlineAccent : ButtonStyle::Neutral, true)) {
-        if (auto p = choose_filtered_file(window, L"Keyring text\0*.txt;*.keyring\0All files\0*.*\0", tr("选择额外 TACT Keyring 文件", "Select extra TACT keyring file"), state.output); !p.empty())
+        static constexpr COMDLG_FILTERSPEC kKeyringFilters[]{
+            {L"Keyring text (*.txt;*.keyring)", L"*.txt;*.keyring"},
+            {L"All files (*.*)", L"*.*"},
+        };
+        if (auto p = choose_filtered_file(window, kKeyringFilters, tr("选择额外 TACT Keyring 文件", "Select extra TACT keyring file"), preferred_output_dir(state, true)); !p.empty())
             app.set_extra_keyring_path(p);
     }
     hint(kr_missing ? (std::string(tr("文件不存在：", "File not found: ")) + utf8(state.extra_keyring_path.wstring()))
@@ -1451,7 +1505,7 @@ void draw_ui(App& app, void* handle) {
 
     if (!state.busy && !ImGui::GetIO().WantTextInput && !ImGui::GetIO().WantCaptureKeyboard && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
         if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O)) {
-            if (auto path = choose_file(window, state.output); !path.empty()) app.open(path);
+            if (auto path = choose_file(window, preferred_output_dir(state, true)); !path.empty()) app.open(path);
         }
         if (ImGui::IsKeyPressed(ImGuiKey_F5)) app.run();
     }
@@ -1550,9 +1604,9 @@ void draw_ui(App& app, void* handle) {
             {"01", tr("获取最新并选择线路", "Fetch & Select Region"),
              tr("在左侧点击「获取最新」，手动点选当前对应的 CN / World / Nexon 线路。",
                 "Click Get latest on the left and select the active CN / World / Nexon region.")},
-            {"02", tr("连接 DMA 或打开本地 PE", "Connect DMA or Open PE"),
-             tr("点击「连接 DMA」（连上后转为绿框），或点击「打开文件」载入已有镜像。",
-                "Click Connect DMA (turns green when connected), or open a local PE dump.")},
+            {"02", tr("连接 DMA 或载入本地 PE", "Connect DMA or Load PE"),
+             tr("点击「连接 DMA」（连上后转为绿框），或点击「载入 PE」打开本地镜像或结果。",
+                "Click Connect DMA (turns green when connected), or click Load PE to open a local dump or result.")},
             {"03", tr("导出 PE 镜像或开始分析", "Export PE or Analyze"),
              tr("一键导出 IDA PE 镜像，或直接点击底部「开始分析」提取全部偏移与解码配方。",
                 "Export an IDA-ready PE dump or click Analyze to extract offsets and recipes.")},
@@ -1671,13 +1725,13 @@ void draw_ui(App& app, void* handle) {
         ImGui::SameLine();
         ImGui::BeginDisabled(state.busy);
         if (glass_button(tr("另存归档…", "Save as…"), ImVec2(92.f * s, 32.f * s), pal, ButtonStyle::Neutral)) {
-            if (auto path = choose_folder(window); !path.empty()) app.save(path);
+            if (auto path = choose_folder(window, nullptr, preferred_output_dir(state, true)); !path.empty()) app.save(path);
         }
         ImGui::EndDisabled();
         if (!state.saved.empty()) {
             ImGui::SameLine();
             if (glass_button(tr("打开目录", "Open folder"), ImVec2(92.f * s, 32.f * s), pal, ButtonStyle::OutlineGreen))
-                ShellExecuteW(window, L"open", state.saved.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                open_in_explorer(window, state.saved);
             hint(utf8(state.saved.wstring()));
         }
         if (view == 0) {
