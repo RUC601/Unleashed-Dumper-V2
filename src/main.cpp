@@ -456,7 +456,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         cleanup_gui();
         print(std::string(error.what()) + "\n", true);
         if (!headless)
-            MessageBoxW(nullptr, ud::wide(error.what()).c_str(), L"Unleashed Dumper V2", MB_OK | MB_ICONERROR);
+            MessageBoxW(nullptr, ud::wide(error.what()).c_str(), L"Unleashed Dumper v2.5", MB_OK | MB_ICONERROR);
         return 2;
     }
 }

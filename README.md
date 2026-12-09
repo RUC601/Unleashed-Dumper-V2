@@ -1,4 +1,4 @@
-# Unleashed Dumper V2
+# Unleashed Dumper v2.5
 
 Self-contained Windows x64 C++20 / DirectX 11 / Dear ImGui desktop tool and CLI for Overwatch 2 static offset analysis, DMA PE dumping, Day-0 CMF/TRG keytable extraction, and local CASC static asset synchronization.
 
@@ -28,8 +28,10 @@ Self-contained Windows x64 C++20 / DirectX 11 / Dear ImGui desktop tool and CLI 
 # 2. Launch GUI
 .\start-v2.ps1
 
-# 3. Build & package a verified portable Windows x64 release ZIP + SHA-256
+# 3. Build & package a verified portable Windows x64 release ZIP + SHA-256 (default: v2.5.0)
 .\package-v2.ps1
+# Or specify a custom release tag:
+# .\package-v2.ps1 -Version v2.5.0
 ```
 
 Optional build flags:

@@ -4,6 +4,7 @@
 /output/
 /logs/
 /config.local/
+/AGENTS.md
 /.vs/
 *.user
 *.suo

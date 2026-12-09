@@ -1,4 +1,4 @@
-Unleashed Dumper V2 — Windows x64
+Unleashed Dumper v2.5 — Windows x64
 
 使用
 1. 完整解压 ZIP 到可写文件夹，双击 UnleashedDumperV2.exe。不要只复制 EXE。

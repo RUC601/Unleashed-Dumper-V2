@@ -87,7 +87,7 @@ std::string VersionSelection::version() const { return selected < 0 ? "" : enter
 
 VersionCandidates latest_versions(std::stop_token stop) {
     requested(stop);
-    Internet session{WinHttpOpen(L"Unleashed-Dumper-V2/2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+    Internet session{WinHttpOpen(L"Unleashed-Dumper/2.5", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
     if (!session.handle) throw std::runtime_error("无法发起版本查询，可手动输入");
     WinHttpSetTimeouts(session.handle, 3000, 4000, 4000, 4000);
     // Same public provider as the existing version component; no Python process or local service.

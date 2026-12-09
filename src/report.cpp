@@ -79,7 +79,7 @@ std::string forum_text(const Result& r, bool bbcode) {
     std::ostringstream out;
     if (bbcode) out << "[code]\n";
     const auto version = !r.archive_version.empty() ? result_version(r) : r.version_source == "PE FileVersion" ? "unknown" : result_version(r);
-    out << "unleashed dumper v2\ngame overwatch 2\ngame version " << version << '\n';
+    out << "unleashed dumper v2.5\ngame overwatch 2\ngame version " << version << '\n';
     if (!r.version.empty() && (r.version_source == "PE FileVersion" || r.version != version))
         out << (r.version_source == "PE FileVersion" ? "file version " : "input version ") << r.version << '\n';
     out << "region " << r.region << "\ndumped " << r.created_utc << "\nstatus " << (r.cancelled ? "cancelled / partial" : partial(r) ? "partial" : "complete") << '\n';

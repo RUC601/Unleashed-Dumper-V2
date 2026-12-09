@@ -1,4 +1,5 @@
 param(
+    [string]$Version = 'v2.5.0',
     [string]$Destination,
     [switch]$SkipBuild,
     [switch]$SkipAssetSync
@@ -34,8 +35,11 @@ if (-not (Test-Path -LiteralPath $readme -PathType Leaf)) {
     throw "Missing portable README template: $readme"
 }
 $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
-$package = Join-Path $Destination "Unleashed-Dumper-V2-$stamp-windows-x64"
-if (Test-Path -LiteralPath $package) { throw 'Package destination already exists.' }
+$tag = if ([string]::IsNullOrWhiteSpace($Version)) { $stamp } else { $Version.Trim() }
+if ($tag -match '[\\/:*?"<>|\s]') { throw "Invalid version tag: $tag" }
+$package = Join-Path $Destination "Unleashed-Dumper-$tag-windows-x64"
+$archive = "$package.zip"
+if ((Test-Path -LiteralPath $package) -or (Test-Path -LiteralPath $archive)) { throw "Package destination already exists: $package" }
 New-Item -ItemType Directory -Path $package -Force | Out-Null
 foreach ($name in $required) { Copy-Item -LiteralPath (Join-Path $release $name) -Destination $package }
 foreach ($name in @('assets','licenses')) { Copy-Item -LiteralPath (Join-Path $release $name) -Destination $package -Recurse }
@@ -48,11 +52,10 @@ Copy-Item -LiteralPath $readme -Destination (Join-Path $package 'README.txt')
 $files = @(Get-ChildItem -LiteralPath $package -File -Recurse | Sort-Object FullName | ForEach-Object {
     [ordered]@{path=$_.FullName.Substring($package.Length+1).Replace('\','/'); bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
 })
-[ordered]@{schema='unleashed-dumper-portable/1'; built_utc=[DateTime]::UtcNow.ToString('o'); files=$files} |
+[ordered]@{schema='unleashed-dumper-portable/1'; version=$tag; built_utc=[DateTime]::UtcNow.ToString('o'); files=$files} |
     ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $package 'manifest.json') -Encoding UTF8
 & (Join-Path $package 'verify-package.ps1')
 if (-not $?) { throw 'Portable package check failed.' }
-$archive = "$package.zip"
 Compress-Archive -LiteralPath $package -DestinationPath $archive -CompressionLevel Optimal
 $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
 Set-Content -LiteralPath "$archive.sha256" -Value "$hash  $([IO.Path]::GetFileName($archive))" -Encoding ASCII

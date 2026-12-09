@@ -16,4 +16,4 @@ if ($dumperProcess.HasExited) {
 if ($dumperProcess.MainWindowHandle -eq 0) {
     throw "Dumper has no visible main window. Check: $dumperErrorLog"
 }
-Write-Host "Unleashed Dumper V2 started (PID $($dumperProcess.Id))."
+Write-Host "Unleashed Dumper v2.5 started (PID $($dumperProcess.Id))."
