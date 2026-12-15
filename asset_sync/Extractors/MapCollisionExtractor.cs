@@ -9,6 +9,7 @@ using TankLib.Chunks;
 using TankLib.Math;
 using TankLib.STU;
 using TankLib.STU.Types;
+using TankLib.STU.Types.Enums;
 
 namespace UnleashedAssetSync.Extractors;
 
@@ -31,6 +32,7 @@ public sealed class MapSyncResult {
     [JsonPropertyName("tri_filename")] public string TriFilename { get; set; } = "";
     [JsonPropertyName("vertex_count")] public uint VertexCount { get; set; }
     [JsonPropertyName("triangle_count")] public uint TriangleCount { get; set; }
+    [JsonPropertyName("skipped_dynamic_entities")] public uint SkippedDynamicEntities { get; set; }
     [JsonPropertyName("file_bytes")] public long FileBytes { get; set; }
     [JsonPropertyName("written")] public bool Written { get; set; }
     [JsonPropertyName("warning")] public string? Warning { get; set; }
@@ -50,8 +52,13 @@ public sealed class MapCollisionExtractor {
         public uint[] Indices = [];
     }
 
-    private readonly Dictionary<ulong, ModelCollisionMesh?> _modelCache = new();
-    private readonly Dictionary<ulong, List<ulong>> _entityModelsCache = new();
+    private sealed class EntityStaticModels {
+        public bool IsDynamic;
+        public List<ulong> Models = [];
+    }
+
+    private readonly Dictionary<(ulong ModelGuid, bool IncludeConvexHulls), ModelCollisionMesh?> _modelCache = new();
+    private readonly Dictionary<ulong, EntityStaticModels> _entityModelsCache = new();
 
     public static List<MapDiffItem> ScanMaps(TankSession session, string assetsDir) {
         var list = new List<MapDiffItem>();
@@ -155,7 +162,7 @@ public sealed class MapCollisionExtractor {
         if (modelGroups?.Placeables != null) {
             foreach (var p in modelGroups.Placeables) {
                 if (p is not teMapPlaceableModelGroup mg) continue;
-                var mesh = GetOrLoadModelCollision(session, mg.Header.Model);
+                var mesh = GetOrLoadModelCollision(session, mg.Header.Model, includeConvexHulls: true);
                 if (mesh == null) continue;
                 for (int g = 0; g < mg.Header.GroupCount && g < mg.Entries.Length; ++g) {
                     var entries = mg.Entries[g];
@@ -168,14 +175,30 @@ public sealed class MapCollisionExtractor {
             }
         }
 
-        // 2. Placed ENTITY (0x0B) -> STUEntityDefinition models (recursive children)
+        // 2. Placed ENTITY (0x0B) -> static-only STUEntityDefinition models (skip doors,
+        //    spawn barriers, payloads, Push barricades, moving platforms, breakable railings,
+        //    client-side movable physics clutter props, and non-LOS foliage/ragdoll convex hulls
+        //    so Embree only bakes permanent LOS architecture and leaves dynamic occlusion to UniCore)
+        uint skippedDynamicEntities = 0;
         var entities = LoadPlaceable(session, header, map.VariantGuidU64, Enums.teMAP_PLACEABLE_TYPE.ENTITY);
         if (entities?.Placeables != null) {
             foreach (var p in entities.Placeables) {
                 if (p is not teMapPlaceableEntity ent) continue;
-                var modelGuids = GetOrLoadEntityModels(session, ent.Header.EntityDefinition);
-                foreach (var modelGuid in modelGuids) {
-                    var mesh = GetOrLoadModelCollision(session, modelGuid);
+                if (HasDynamicInstanceData(ent.InstanceData)) {
+                    ++skippedDynamicEntities;
+                    continue;
+                }
+                var entityInfo = GetOrLoadEntityModels(session, ent.Header.EntityDefinition);
+                if (entityInfo.IsDynamic) {
+                    ++skippedDynamicEntities;
+                    continue;
+                }
+                foreach (var modelGuid in entityInfo.Models) {
+                    // Static ENTITY architecture (buildings, walls, dropships, tree trunks) carries
+                    // explicit per-triangle LOS masks (STU_537E56E4 & 0x40). ENTITY ConvexHulls
+                    // (STU_B3800E70) carry no LOS mask and belong to foliage brush volumes, hanging
+                    // physics fixtures, and client-side clutter props, so omit hulls on ENTITY.
+                    var mesh = GetOrLoadModelCollision(session, modelGuid, includeConvexHulls: false);
                     if (mesh == null) continue;
                     AppendTransformed(outVerts, outIndices, mesh, ent.Header.Translation, ent.Header.Scale, ent.Header.Rotation);
                 }
@@ -187,7 +210,7 @@ public sealed class MapCollisionExtractor {
         if (singleModels?.Placeables != null) {
             foreach (var p in singleModels.Placeables) {
                 if (p is not teMapPlaceableSingleModel sm) continue;
-                var mesh = GetOrLoadModelCollision(session, sm.Header.Model);
+                var mesh = GetOrLoadModelCollision(session, sm.Header.Model, includeConvexHulls: true);
                 if (mesh == null) continue;
                 AppendTransformed(outVerts, outIndices, mesh, sm.Header.Translation, sm.Header.Scale, sm.Header.Rotation);
             }
@@ -201,6 +224,7 @@ public sealed class MapCollisionExtractor {
         WriteOwtrAtomic(outPath, outVerts, outIndices);
         result.VertexCount = (uint)outVerts.Count;
         result.TriangleCount = (uint)(outIndices.Count / 3);
+        result.SkippedDynamicEntities = skippedDynamicEntities;
         result.FileBytes = new FileInfo(outPath).Length;
         result.Written = true;
         return result;
@@ -274,20 +298,83 @@ public sealed class MapCollisionExtractor {
         }
     }
 
-    private List<ulong> GetOrLoadEntityModels(TankSession session, ulong entityGuid) {
+    private static bool HasDynamicInstanceData(STUComponentInstanceData[]? instanceData) {
+        if (instanceData == null) return false;
+        foreach (var inst in instanceData) {
+            if (inst is STUStatescriptComponentInstanceData
+                or STUParametricMovementComponentInstanceData
+                or STUTargetTagInstanceData
+                or STU_0993C1FE
+                or STU_A53894DC) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsDynamicEntityComponent(STUEntityComponent comp) {
+        // Scripted/networked/moving/destructible components:
+        // - STUStatescriptComponent: spawn doors, yellow one-way spawn barriers, gates, triggers
+        // - STUMirroredEntityComponent: server-replicated dynamic state (doors, spawn barriers,
+        //   payloads, Push barricades, moving platforms, STUMirroredIdleAnimComponent, etc.)
+        // - STUEscortComponent: escort payloads
+        // - STURayCastReceiverComponent / STUTargetTagComponent: interactive doors, barriers, targets
+        // - STULocalIdleAnimComponent: animated moving platforms / rotating map obstacles
+        // - STU_737122F7 / STU_FBBC6291 / STU_66A032BC / STU_FCD6BA0A / STU_92584312:
+        //   dynamic movers, checkpoint doors, game-message triggers
+        // - STU_B42D3EF2: breakable / destructible railings and props
+        // - STUContactSetComponent: client-side movable/knockable/breakable physics clutter props
+        //   (spawn books, chairs, monitors, mugs, lamps, hanging signs/chandeliers, Busan panels)
+        // - STUVoiceSetComponent / STU_05DE82F2 / STU_F6AAC17F / STU_78199064: NPC/character entities
+        if (comp is STUStatescriptComponent
+            or STUMirroredEntityComponent
+            or STUEscortComponent
+            or STURayCastReceiverComponent
+            or STULocalIdleAnimComponent
+            or STUTargetTagComponent
+            or STUContactSetComponent
+            or STUVoiceSetComponent
+            or STU_05DE82F2
+            or STU_F6AAC17F
+            or STU_78199064
+            or STU_737122F7
+            or STU_FBBC6291
+            or STU_66A032BC
+            or STU_FCD6BA0A
+            or STU_92584312
+            or STU_B42D3EF2) {
+            return true;
+        }
+        if (comp is STUModelComponent mc) {
+            if (mc.m_animBlendTreeSet != 0 ||
+                mc.m_36F54327 != 0 ||
+                mc.m_FD090EAD != 0 ||
+                mc.m_breakableConfig != null ||
+                mc.m_rigidBodyConfig != null ||
+                mc.m_clothConfig != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private EntityStaticModels GetOrLoadEntityModels(TankSession session, ulong entityGuid) {
         if (_entityModelsCache.TryGetValue(entityGuid, out var cached)) return cached;
 
-        var models = new List<ulong>();
+        var info = new EntityStaticModels();
         var visited = new HashSet<ulong>();
-        CollectEntityModels(session, entityGuid, models, visited);
-        _entityModelsCache[entityGuid] = models;
-        return models;
+        CollectEntityModels(session, entityGuid, info, visited);
+        if (info.IsDynamic) {
+            info.Models.Clear();
+        }
+        _entityModelsCache[entityGuid] = info;
+        return info;
     }
 
     private static void CollectEntityModels(
         TankSession session,
         ulong entityGuid,
-        List<ulong> output,
+        EntityStaticModels output,
         HashSet<ulong> visited) {
         if (entityGuid == 0 || !visited.Add(entityGuid)) return;
         var def = session.GetInstance<STUEntityDefinition>(entityGuid);
@@ -295,9 +382,13 @@ public sealed class MapCollisionExtractor {
 
         if (def.m_componentMap != null) {
             foreach (var comp in def.m_componentMap.Values) {
+                if (comp == null) continue;
+                if (IsDynamicEntityComponent(comp)) {
+                    output.IsDynamic = true;
+                }
                 if (comp is STUModelComponent mc) {
                     ulong modelGuid = mc.m_F5ADE169 != 0 ? (ulong)mc.m_F5ADE169 : (ulong)mc.m_model;
-                    if (modelGuid != 0) output.Add(modelGuid);
+                    if (modelGuid != 0) output.Models.Add(modelGuid);
                 }
             }
         }
@@ -311,9 +402,10 @@ public sealed class MapCollisionExtractor {
         }
     }
 
-    private ModelCollisionMesh? GetOrLoadModelCollision(TankSession session, ulong modelGuid) {
+    private ModelCollisionMesh? GetOrLoadModelCollision(TankSession session, ulong modelGuid, bool includeConvexHulls) {
         if (modelGuid == 0) return null;
-        if (_modelCache.TryGetValue(modelGuid, out var cached)) return cached;
+        var cacheKey = (modelGuid, includeConvexHulls);
+        if (_modelCache.TryGetValue(cacheKey, out var cached)) return cached;
 
         ModelCollisionMesh? parsed = null;
         try {
@@ -322,19 +414,25 @@ public sealed class MapCollisionExtractor {
                 var chunked = new teChunkedData(stream);
                 var mstu = chunked.GetChunk<teModelChunk_STU>();
                 var stuModel = mstu?.StructuredData;
-                if (stuModel?.m_CB4D298D != null) {
-                    parsed = ExtractCollisionFromStuModel(stuModel);
+                if (stuModel?.m_CB4D298D != null &&
+                    stuModel.m_breakable == null &&
+                    stuModel.m_skeleton == 0) {
+                    // Foliage models (Enum_950F7205.xBDC1A69F) use STU_B3800E70 ConvexHulls for
+                    // shoot-through bush/canopy brush effects while solid tree trunks use
+                    // STU_537E56E4 TriMeshes with LOS bit 0x40; never bake foliage convex hulls.
+                    bool allowHulls = includeConvexHulls && stuModel.m_usageCategory != Enum_950F7205.xBDC1A69F;
+                    parsed = ExtractCollisionFromStuModel(stuModel, allowHulls);
                 }
             }
         } catch {
             parsed = null;
         }
 
-        _modelCache[modelGuid] = parsed;
+        _modelCache[cacheKey] = parsed;
         return parsed;
     }
 
-    private static ModelCollisionMesh? ExtractCollisionFromStuModel(STUModel model) {
+    private static ModelCollisionMesh? ExtractCollisionFromStuModel(STUModel model, bool includeConvexHulls) {
         var verts = new List<Vector3>();
         var indices = new List<uint>();
 
@@ -387,7 +485,7 @@ public sealed class MapCollisionExtractor {
                     verts.AddRange(localVerts);
                     indices.AddRange(localIndices);
                 }
-            } else if (shape is STU_B3800E70 hull) {
+            } else if (includeConvexHulls && shape is STU_B3800E70 hull) {
                 if (hull.m_88FCECD7 == null || hull.m_0674FD43 == null) continue;
                 var hullVerts = hull.m_88FCECD7;
                 var hullPlanes = hull.m_0674FD43;
